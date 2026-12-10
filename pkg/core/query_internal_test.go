@@ -229,7 +229,11 @@ func TestInternalEdgeCases(t *testing.T) {
 		t.Fatalf("expected Table 'parents_archive', got %q", syncExplicit.Statement.Table)
 	}
 
-	// 5. schemaQueryClauseExprs non-WHERE and non-clause.Where guards.
+	// 5. rewritePrimaryKeyWhereAlias guards (nil schema, missing WHERE).
+	rewritePrimaryKeyWhereAlias(&gorm.Statement{}, "parents", "u")
+	rewritePrimaryKeyWhereAlias(&gorm.Statement{Schema: qb.schema, Clauses: map[string]clause.Clause{}}, "parents", "u")
+
+	// 6. schemaQueryClauseExprs non-WHERE and non-clause.Where guards.
 	sNoWhere := &schema.Schema{QueryClauses: []clause.Interface{nonWhereQueryClause{}}}
 	if exprs := schemaQueryClauseExprs(context.Background(), db, sNoWhere, "a"); exprs != nil {
 		t.Fatalf("expected nil for non-WHERE clause, got %v", exprs)

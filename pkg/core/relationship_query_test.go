@@ -1435,11 +1435,12 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			GetContainer().EnableScanning()
 			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
 
-			Expect(qfDB.Create(&Customer{
+			aliceQF := Customer{
 				Name:    "Alice",
 				Code:    "A1",
 				Address: PrimaryAddress{City: "Paris", ZipCode: "75001", Country: "FR"},
-			}).Error).NotTo(HaveOccurred())
+			}
+			Expect(qfDB.Create(&aliceQF).Error).NotTo(HaveOccurred())
 			Expect(qfDB.Create(&Customer{
 				Name:    "Carol",
 				Code:    "C1",
@@ -1465,6 +1466,17 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 				Find(&rowsCurrent).Error).NotTo(HaveOccurred())
 			Expect(rowsCurrent).To(HaveLen(2))
 			Expect(rowsCurrent[0].Name).To(Equal("Carol"))
+
+			// Destination struct with a populated primary key under nested aliased FROM must qualify the PK predicate with alias "u"!
+			destWithPK := Customer{Model: gorm.Model{ID: aliceQF.ID}}
+			Expect(repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Scopes(func(d2 *gorm.DB) *gorm.DB {
+						return d2.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+					})
+				}).
+				Take(&destWithPK).Error).NotTo(HaveOccurred())
+			Expect(destWithPK.Name).To(Equal("Alice"))
 
 			// TableExpr with bound variables + clause.From{Name: clause.CurrentTable, Alias: "u"} must preserve TableExpr and vars!
 			var rowsSubquery []Customer

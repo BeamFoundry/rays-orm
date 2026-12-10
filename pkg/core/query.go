@@ -281,8 +281,9 @@ func syncParentTableAlias(stmt *gorm.Statement) (prevTable, alias string) {
 
 // buildSelectClauseBuilder installs a ClauseBuilder on SELECT that runs after every scope
 // wave (including scopes enqueued by other scopes) has drained. It synchronizes Statement.Table
-// to the final FROM alias and updates QueryFields/Omits/Joins SELECT column qualifiers before
-// SELECT, FROM, WHERE (including SoftDelete), and ORDER BY are rendered.
+// to the final FROM alias and updates QueryFields/Omits/Joins SELECT column qualifiers as well
+// as destination-primary-key WHERE predicates before SELECT, FROM, WHERE (including SoftDelete),
+// and ORDER BY are rendered.
 func buildSelectClauseBuilder(prev clause.ClauseBuilder) clause.ClauseBuilder {
 	return func(c clause.Clause, builder clause.Builder) {
 		if stmt, ok := builder.(*gorm.Statement); ok {
@@ -299,10 +300,46 @@ func buildSelectClauseBuilder(prev clause.ClauseBuilder) clause.ClauseBuilder {
 					sel.Columns = cols
 					c.Expression = sel
 				}
+				rewritePrimaryKeyWhereAlias(stmt, prevTable, alias)
 			}
 		}
 		c.Builder = prev
 		c.Build(builder)
+	}
+}
+
+func rewritePrimaryKeyWhereAlias(stmt *gorm.Statement, prevTable, alias string) {
+	if stmt.Schema == nil {
+		return
+	}
+	where, ok := stmt.Clauses["WHERE"].Expression.(clause.Where)
+	if !ok {
+		return
+	}
+	pkNames := make(map[string]struct{}, len(stmt.Schema.PrimaryFields))
+	for _, pk := range stmt.Schema.PrimaryFields {
+		pkNames[pk.DBName] = struct{}{}
+	}
+	rewritten := false
+	exprs := make([]clause.Expression, len(where.Exprs))
+	for i, expr := range where.Exprs {
+		if eq, ok := expr.(clause.Eq); ok {
+			if col, ok := eq.Column.(clause.Column); ok && col.Table == prevTable {
+				if _, isPK := pkNames[col.Name]; isPK {
+					col.Table = alias
+					eq.Column = col
+					expr = eq
+					rewritten = true
+				}
+			}
+		}
+		exprs[i] = expr
+	}
+	if rewritten {
+		where.Exprs = exprs
+		c := stmt.Clauses["WHERE"]
+		c.Expression = where
+		stmt.Clauses["WHERE"] = c
 	}
 }
 
