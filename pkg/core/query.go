@@ -335,12 +335,12 @@ func expectedGormParentSelectDBNames(stmt *gorm.Statement) ([]string, bool) {
 	if stmt.DB != nil && stmt.ReflectValue.IsValid() {
 		queryFields := stmt.QueryFields
 		if !queryFields {
+			//nolint:revive,exhaustive // not needed
 			switch stmt.ReflectValue.Kind() {
 			case reflect.Struct:
 				queryFields = stmt.ReflectValue.Type() != stmt.Schema.ModelType
 			case reflect.Slice:
 				queryFields = stmt.ReflectValue.Type().Elem() != stmt.Schema.ModelType
-			default:
 			}
 		}
 		if queryFields {
@@ -754,12 +754,12 @@ func (e *existsExpr) Build(builder clause.Builder) {
 				})
 			}
 		}
-		onExprs = append(onExprs, joinClauses.where...)
 		writeSQL(builder, " INNER JOIN ")
 		builder.WriteQuoted(clause.Table{Name: e.rel.JoinTable.Table, Alias: e.joinAlias})
 		writeSQL(builder, " ON ")
 		writeAndExprs(builder, onExprs)
 		writeAliasedJoins(builder, joinClauses.joins, e.rel.JoinTable, e.joinAlias)
+		whereExprs = append(whereExprs, joinClauses.where...)
 	} else {
 		whereExprs = append(whereExprs, buildJoinConditions(e.rel, e.parentTable, e.alias)...)
 	}
@@ -1112,7 +1112,7 @@ func buildOrderSubquery(builder clause.Builder, o *orderByQuery, ctx queryBuildC
 	writeSQL(builder, " FROM ")
 	var hop0Where []clause.Expression
 	if multiHop && len(hopClauses[0].joins) > 0 {
-		writeIsolatedOrderHop(builder, rels[0].FieldSchema, aliases[0], hopClauses[0])
+		writeIsolatedOrderHop(builder, rels[0].FieldSchema, aliases[0], hopClauses[0], requiredOrderHopColumns(rels, 0, leafField))
 	} else {
 		builder.WriteQuoted(clause.Table{Name: rels[0].FieldSchema.Table, Alias: aliases[0]})
 		writeAliasedJoins(builder, hopClauses[0].joins, rels[0].FieldSchema, aliases[0])
@@ -1123,7 +1123,7 @@ func buildOrderSubquery(builder clause.Builder, o *orderByQuery, ctx queryBuildC
 		writeSQL(builder, " INNER JOIN ")
 		var hopWhere []clause.Expression
 		if len(hopClauses[i].joins) > 0 {
-			writeIsolatedOrderHop(builder, rels[i].FieldSchema, aliases[i], hopClauses[i])
+			writeIsolatedOrderHop(builder, rels[i].FieldSchema, aliases[i], hopClauses[i], requiredOrderHopColumns(rels, i, leafField))
 		} else {
 			builder.WriteQuoted(clause.Table{Name: rels[i].FieldSchema.Table, Alias: aliases[i]})
 			hopWhere = hopClauses[i].where
@@ -1208,10 +1208,12 @@ func extractChildQueryClauses(stmtCtx context.Context, db *gorm.DB, s *schema.Sc
 
 	var out childQueryClauses
 	for name, c := range tmpStmt.Clauses {
-		if c.Expression == nil && c.Builder == nil {
+		decorated := c.BeforeExpression != nil || c.AfterNameExpression != nil || c.AfterExpression != nil
+		if c.Expression == nil && c.Builder == nil && !decorated {
 			continue
 		}
-		if name == "WHERE" && c.Builder == nil {
+		if name == "WHERE" && c.Builder == nil && !decorated {
+			//nolint:revive // not needed
 			switch expr := c.Expression.(type) {
 			case clause.Where:
 				if len(expr.Exprs) > 0 {
@@ -1220,6 +1222,7 @@ func extractChildQueryClauses(stmtCtx context.Context, db *gorm.DB, s *schema.Sc
 				continue
 			case clause.Expr:
 				if strings.TrimSpace(expr.SQL) != "" {
+					expr.SQL = terminateTrailingComment(expr.SQL)
 					out.where = []clause.Expression{&aliasedWhereExpr{
 						where:       clause.Where{Exprs: []clause.Expression{expr}},
 						childSchema: s,
@@ -1227,10 +1230,9 @@ func extractChildQueryClauses(stmtCtx context.Context, db *gorm.DB, s *schema.Sc
 					}}
 				}
 				continue
-			default:
 			}
 		}
-		if name == "FROM" && c.Builder == nil {
+		if name == "FROM" && c.Builder == nil && !decorated {
 			if from, ok := c.Expression.(clause.From); ok && len(from.Tables) == 0 && len(from.Joins) > 0 {
 				out.joins = from.Joins
 				continue
@@ -1241,10 +1243,57 @@ func extractChildQueryClauses(stmtCtx context.Context, db *gorm.DB, s *schema.Sc
 	return out, nil
 }
 
-func writeIsolatedOrderHop(builder clause.Builder, s *schema.Schema, alias string, hc childQueryClauses) {
+func terminateTrailingComment(sql string) string {
+	lastLine := sql[strings.LastIndexByte(sql, '\n')+1:]
+	if strings.Contains(lastLine, "--") || strings.Contains(lastLine, "#") {
+		return sql + "\n"
+	}
+	return sql
+}
+
+func requiredOrderHopColumns(rels []*schema.Relationship, hopIdx int, leafField *schema.Field) []string {
+	seen := make(map[string]struct{})
+	var cols []string
+	add := func(name string) {
+		if _, ok := seen[name]; !ok {
+			seen[name] = struct{}{}
+			cols = append(cols, name)
+		}
+	}
+	for _, ref := range rels[hopIdx].References {
+		if ref.OwnPrimaryKey || ref.PrimaryValue != "" {
+			add(ref.ForeignKey.DBName)
+		} else {
+			add(ref.PrimaryKey.DBName)
+		}
+	}
+	if hopIdx+1 < len(rels) {
+		for _, ref := range rels[hopIdx+1].References {
+			if ref.OwnPrimaryKey {
+				add(ref.PrimaryKey.DBName)
+			} else if ref.PrimaryValue == "" {
+				add(ref.ForeignKey.DBName)
+			}
+		}
+	}
+	for _, pk := range rels[hopIdx].FieldSchema.PrimaryFields {
+		add(pk.DBName)
+	}
+	if hopIdx == len(rels)-1 && leafField != nil {
+		add(leafField.DBName)
+	}
+	return cols
+}
+
+func writeIsolatedOrderHop(builder clause.Builder, s *schema.Schema, alias string, hc childQueryClauses, cols []string) {
 	writeSQL(builder, "(SELECT ")
-	builder.WriteQuoted(clause.Table{Name: alias})
-	writeSQL(builder, ".* FROM ")
+	for i, col := range cols {
+		if i > 0 {
+			writeByte(builder, ',')
+		}
+		builder.WriteQuoted(clause.Column{Table: alias, Name: col})
+	}
+	writeSQL(builder, " FROM ")
 	builder.WriteQuoted(clause.Table{Name: s.Table, Alias: alias})
 	writeAliasedJoins(builder, hc.joins, s, alias)
 	if len(hc.where) > 0 {

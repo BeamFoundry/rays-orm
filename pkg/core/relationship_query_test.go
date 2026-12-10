@@ -608,7 +608,15 @@ type CustomPKLeaf struct {
 	Code            string `gorm:"primaryKey"`
 	CustomPKChildID string
 	Label           string
+	RowID           int64 `gorm:"column:rowid;->;-:migration"`
 	Filter          JoinAndPKTag
+}
+
+type CustomPKParentTag struct {
+	Code             string `gorm:"primaryKey"`
+	CustomPKParentID uint
+	TagID            uint
+	Filter           JoinAndPKTag
 }
 
 //nolint:govet // Test entity
@@ -626,14 +634,17 @@ type CustomPKParent struct {
 	Name     string
 	Child    CustomPKChild   `gorm:"foreignKey:CustomPKParent"`
 	Children []CustomPKChild `gorm:"foreignKey:CustomPKParent"`
+	Tags     []Tag           `gorm:"many2many:custom_pk_parent_tags;"`
 }
 
 type CustomPKParentRepository struct {
 	OrmRepository[CustomPKParent, uint]
 
 	findAnyByChildrenIsNotNull                func(...OrmQueryFunc) []CustomPKParent
+	findAnyByTagsName                         func(string, ...OrmQueryFunc) []CustomPKParent
 	findAllByNameLikeOrderByChildLabelAsc     func(string) []CustomPKParent
 	findAllByNameLikeOrderByChildLeafLabelAsc func(string) []CustomPKParent
+	findAllByNameLikeOrderByChildLeafRowIDAsc func(string) []CustomPKParent
 }
 
 func ptrStr(s string) *string {
@@ -1860,7 +1871,8 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			GetContainer().Reset()
 
 			joinDB := openManagedSQLiteDB(nil)
-			Expect(joinDB.AutoMigrate(&ChildStatus{}, &CustomPKParent{}, &CustomPKChild{}, &CustomPKLeaf{})).NotTo(HaveOccurred())
+			Expect(joinDB.SetupJoinTable(&CustomPKParent{}, "Tags", &CustomPKParentTag{})).NotTo(HaveOccurred())
+			Expect(joinDB.AutoMigrate(&ChildStatus{}, &Tag{}, &CustomPKParent{}, &CustomPKChild{}, &CustomPKLeaf{}, &CustomPKParentTag{})).NotTo(HaveOccurred())
 
 			repo := &CustomPKParentRepository{}
 			AddBeamFor(joinDB)
@@ -1876,23 +1888,30 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			Expect(joinDB.Create(&ChildStatus{ChildCode: "L-OK-2", Active: true}).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&ChildStatus{ChildCode: "L-INACTIVE-1", Active: false}).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&ChildStatus{ChildCode: "L-INACTIVE-2", Active: false}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "JT-OK", Active: true}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "JT-INACTIVE", Active: false}).Error).NotTo(HaveOccurred())
 
-			Expect(joinDB.Create(&CustomPKParent{
+			vipTag := Tag{Name: "VIP"}
+			Expect(joinDB.Create(&vipTag).Error).NotTo(HaveOccurred())
+
+			matchedParent := CustomPKParent{
 				Name: "Matched",
 				Children: []CustomPKChild{{
 					Code:  "C-OK",
 					Label: "B",
 					Leaf:  CustomPKLeaf{Code: "L-OK-1", Label: "Z-LEAF"},
 				}},
-			}).Error).NotTo(HaveOccurred())
-			Expect(joinDB.Create(&CustomPKParent{
+			}
+			Expect(joinDB.Create(&matchedParent).Error).NotTo(HaveOccurred())
+			inactiveLeafParent := CustomPKParent{
 				Name: "InactiveLeaf",
 				Children: []CustomPKChild{{
 					Code:  "C-OK-2",
 					Label: "A",
 					Leaf:  CustomPKLeaf{Code: "L-INACTIVE-2", Label: "A-LEAF"},
 				}},
-			}).Error).NotTo(HaveOccurred())
+			}
+			Expect(joinDB.Create(&inactiveLeafParent).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&CustomPKParent{
 				Name: "InactiveChild",
 				Children: []CustomPKChild{{
@@ -1910,6 +1929,9 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 				}},
 			}).Error).NotTo(HaveOccurred())
 
+			Expect(joinDB.Create(&CustomPKParentTag{Code: "JT-OK", CustomPKParentID: matchedParent.ID, TagID: vipTag.ID}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&CustomPKParentTag{Code: "JT-INACTIVE", CustomPKParentID: inactiveLeafParent.ID, TagID: vipTag.ID}).Error).NotTo(HaveOccurred())
+
 			// Only "Matched" and "InactiveLeaf" pass BOTH the child_statuses JOIN (active=true) AND child PrimaryColumn <> "EXCLUDED".
 			res := repo.findAnyByChildrenIsNotNull()
 			Expect(res).To(HaveLen(2))
@@ -1917,6 +1939,12 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 
 			// Unscoped includes all 4 parents.
 			Expect(repo.findAnyByChildrenIsNotNull(WithUnscoped())).To(HaveLen(4))
+
+			// Many2Many join-table QueryClause with lookup JOIN evaluates join-table WHERE after lookup joins.
+			taggedScoped := repo.findAnyByTagsName("VIP")
+			Expect(taggedScoped).To(HaveLen(1))
+			Expect(taggedScoped[0].Name).To(Equal("Matched"))
+			Expect(repo.findAnyByTagsName("VIP", WithUnscoped())).To(HaveLen(2))
 
 			// 1-to-1 OrderBy subquery also preserves the child_statuses JOIN and resolves child PrimaryColumn.
 			ordered := repo.findAllByNameLikeOrderByChildLabelAsc("%")
@@ -1929,6 +1957,11 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			multiOrdered := repo.findAllByNameLikeOrderByChildLeafLabelAsc("%")
 			Expect(multiOrdered).To(HaveLen(4))
 			Expect(multiOrdered[3].Name).To(Equal("Matched"))
+
+			// Derived-table projection explicitly selects implicit SQLite rowid when ordered by Child.Leaf.RowID.
+			multiRowID := repo.findAllByNameLikeOrderByChildLeafRowIDAsc("%")
+			Expect(multiRowID).To(HaveLen(4))
+			Expect(multiRowID[3].Name).To(Equal("Matched"))
 		})
 
 		It("emits all composite primary-key columns in schema order as single-row tie-breakers", func() {

@@ -124,6 +124,23 @@ func (rawWhereExprClause) MergeClause(c *clause.Clause) {
 	c.Expression = clause.Expr{SQL: "1=1"}
 }
 
+type rawWhereCommentClause struct{}
+
+func (rawWhereCommentClause) Name() string         { return "WHERE" }
+func (rawWhereCommentClause) Build(clause.Builder) {}
+func (rawWhereCommentClause) MergeClause(c *clause.Clause) {
+	c.Expression = clause.Expr{SQL: "1=1 OR 2=2 -- trailing"}
+}
+
+type decoratedWhereClause struct{}
+
+func (decoratedWhereClause) Name() string         { return "WHERE" }
+func (decoratedWhereClause) Build(clause.Builder) {}
+func (decoratedWhereClause) MergeClause(c *clause.Clause) {
+	c.Expression = clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "1=1"}}}
+	c.AfterExpression = clause.Expr{SQL: "/* trailing */"}
+}
+
 type unsupportedWhereClause struct{}
 
 func (unsupportedWhereClause) Name() string         { return "WHERE" }
@@ -269,17 +286,33 @@ func TestInternalEdgeCases(t *testing.T) {
 		Joins("Unknown.Relation")
 	joinDB.Statement.Schema = qb.schema
 	joinDB.Statement.Joins[1].Alias = "custom_leaf"
+	expectedAssoc := []clause.Column{
+		{Table: "Child", Name: "name", Alias: "Child__name"},
+		{Table: "Child", Name: "id", Alias: "Child__id"},
+		{Table: "Child", Name: "parent_id", Alias: "Child__parent_id"},
+		{Table: "custom_leaf", Name: "label", Alias: "custom_leaf__label"},
+		{Table: "custom_leaf", Name: "id", Alias: "custom_leaf__id"},
+		{Table: "custom_leaf", Name: "child_id", Alias: "custom_leaf__child_id"},
+	}
 	assocCols := expectedGormJoinSelectCols(joinDB.Statement)
-	if len(assocCols) == 0 {
-		t.Fatal("expected association select columns for Child and Child.Leaf joins")
+	if !reflect.DeepEqual(assocCols, expectedAssoc) {
+		t.Fatalf("expected association columns %+v, got %+v", expectedAssoc, assocCols)
 	}
-	badAssocSel := clause.Select{Columns: make([]clause.Column, 0, len(qb.schema.DBNames)+len(assocCols))}
+	parentCols := make([]clause.Column, 0, len(qb.schema.DBNames))
 	for _, dbName := range qb.schema.DBNames {
-		badAssocSel.Columns = append(badAssocSel.Columns, clause.Column{Table: "parents", Name: dbName})
+		parentCols = append(parentCols, clause.Column{Table: "parents", Name: dbName})
 	}
-	badAssocSel.Columns = append(badAssocSel.Columns, assocCols...)
-	badAssocSel.Columns[len(badAssocSel.Columns)-1].Alias = "tampered"
-	if _, ok := gormGeneratedParentSelectCount(joinDB.Statement, badAssocSel, "parents"); ok {
+	goodAssocSel := clause.Select{Columns: append(append([]clause.Column(nil), parentCols...), expectedAssoc...)}
+	if count, ok := gormGeneratedParentSelectCount(joinDB.Statement, goodAssocSel, "parents"); !ok || count != len(parentCols) {
+		t.Fatalf("expected unmodified Child + custom_leaf projection to pass with count=%d, got count=%d ok=%v", len(parentCols), count, ok)
+	}
+	childOnlySel := clause.Select{Columns: append(append([]clause.Column(nil), parentCols...), expectedAssoc[:3]...)}
+	if _, ok := gormGeneratedParentSelectCount(joinDB.Statement, childOnlySel, "parents"); ok {
+		t.Fatal("expected Child-only projection to fail when Child.Leaf is also joined")
+	}
+	tamperedSel := clause.Select{Columns: append([]clause.Column(nil), goodAssocSel.Columns...)}
+	tamperedSel.Columns[len(tamperedSel.Columns)-1].Alias = "tampered"
+	if _, ok := gormGeneratedParentSelectCount(joinDB.Statement, tamperedSel, "parents"); ok {
 		t.Fatal("expected false when association column alias mismatches expected join metadata")
 	}
 	syncDB := db.Session(&gorm.Session{NewDB: true}).Model(&p).
@@ -348,9 +381,49 @@ func TestInternalEdgeCases(t *testing.T) {
 	if rawCheckStmt.SQL.String() != "(1=1)" {
 		t.Fatalf("expected parenthesized raw WHERE expr '(1=1)', got %q", rawCheckStmt.SQL.String())
 	}
+	sRawComment := &schema.Schema{QueryClauses: []clause.Interface{rawWhereCommentClause{}}}
+	resRawComment, clauseErr := extractChildQueryClauses(context.Background(), db, sRawComment, "a")
+	if clauseErr != nil || len(resRawComment.where) != 1 {
+		t.Fatalf("expected commented raw clause.Expr on WHERE to be preserved, got %+v err=%v", resRawComment, clauseErr)
+	}
+	rawCommentStmt := &gorm.Statement{DB: db.Session(&gorm.Session{NewDB: true}), ConnPool: db.ConnPool}
+	resRawComment.where[0].Build(rawCommentStmt)
+	if rawCommentStmt.SQL.String() != "(1=1 OR 2=2 -- trailing\n)" {
+		t.Fatalf("expected newline before closing paren for commented WHERE expr, got %q", rawCommentStmt.SQL.String())
+	}
+	sDecoratedWhere := &schema.Schema{QueryClauses: []clause.Interface{decoratedWhereClause{}}}
+	if _, err := extractChildQueryClauses(context.Background(), db, sDecoratedWhere, "a"); err == nil {
+		t.Fatal("expected UnsupportedQueryClauseError for WHERE clause with AfterExpression decoration")
+	}
 	sUnsupportedWhere := &schema.Schema{QueryClauses: []clause.Interface{unsupportedWhereClause{}}}
 	if _, err := extractChildQueryClauses(context.Background(), db, sUnsupportedWhere, "a"); err == nil {
 		t.Fatal("expected UnsupportedQueryClauseError for non-Where/non-Expr WHERE clause")
+	}
+
+	// Verify requiredOrderHopColumns handles BelongsTo hops (OwnPrimaryKey == false) on both hop 0 and hop 1.
+	btHop0 := &schema.Relationship{
+		Name:        "Hop0",
+		Type:        schema.BelongsTo,
+		FieldSchema: &schema.Schema{PrimaryFields: []*schema.Field{{DBName: "id"}}},
+		References: []*schema.Reference{{
+			PrimaryKey:    &schema.Field{DBName: "id"},
+			ForeignKey:    &schema.Field{DBName: "hop0_id"},
+			OwnPrimaryKey: false,
+		}},
+	}
+	btHop1 := &schema.Relationship{
+		Name:        "Hop1",
+		Type:        schema.BelongsTo,
+		FieldSchema: &schema.Schema{PrimaryFields: []*schema.Field{{DBName: "id"}}},
+		References: []*schema.Reference{{
+			PrimaryKey:    &schema.Field{DBName: "id"},
+			ForeignKey:    &schema.Field{DBName: "hop1_id"},
+			OwnPrimaryKey: false,
+		}},
+	}
+	gotBTCols := requiredOrderHopColumns([]*schema.Relationship{btHop0, btHop1}, 0, &schema.Field{DBName: "label"})
+	if !reflect.DeepEqual(gotBTCols, []string{"id", "hop1_id"}) {
+		t.Fatalf("expected BelongsTo hop 0 required columns [id hop1_id], got %v", gotBTCols)
 	}
 
 	// Verify existsExpr and buildOrderSubquery surface unsupported QueryClause errors via builder.AddError.
