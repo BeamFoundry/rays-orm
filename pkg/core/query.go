@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -221,6 +222,62 @@ func (b *betweenExpr) Build(builder clause.Builder) {
 	builder.AddVar(builder, b.high)
 }
 
+func extractTableExprAlias(sql string) string {
+	if m := quotedTableAliasRegexp.FindStringSubmatch(sql); len(m) == 5 {
+		for _, g := range m[1:] {
+			if g != "" {
+				return g
+			}
+		}
+	}
+	return ""
+}
+
+// syncParentTableAlias runs in a deferred scope wave after all caller scopes and before
+// GORM's BuildQuerySQL constructs SELECT projections (including QueryFields) and SoftDelete
+// filters. It preserves the real FROM source table name before setting Statement.Table to the
+// effective alias so clause.CurrentTable never replaces a source table with its own alias.
+func syncParentTableAlias(txDB *gorm.DB) *gorm.DB {
+	stmt := txDB.Statement
+	if stmt.Schema == nil && stmt.Model != nil {
+		//nolint:errcheck // GORM Parse stores any error on Statement
+		stmt.Parse(stmt.Model)
+	}
+
+	sourceTable := stmt.Table
+	if sourceTable == "" && stmt.Schema != nil {
+		sourceTable = stmt.Schema.Table
+	}
+
+	if c, ok := stmt.Clauses["FROM"]; ok {
+		if from, ok := c.Expression.(clause.From); ok && len(from.Tables) > 0 {
+			if from.Tables[0].Alias != "" {
+				if from.Tables[0].Name == "" || from.Tables[0].Name == clause.CurrentTable {
+					tables := make([]clause.Table, len(from.Tables))
+					copy(tables, from.Tables)
+					tables[0].Name = sourceTable
+					from.Tables = tables
+					c.Expression = from
+					stmt.Clauses["FROM"] = c
+				}
+				stmt.Table = from.Tables[0].Alias
+				return txDB
+			}
+			if from.Tables[0].Name != "" && from.Tables[0].Name != clause.CurrentTable {
+				stmt.Table = from.Tables[0].Name
+				return txDB
+			}
+		}
+	}
+
+	if stmt.TableExpr != nil {
+		if alias := extractTableExprAlias(stmt.TableExpr.SQL); alias != "" {
+			stmt.Table = alias
+		}
+	}
+	return txDB
+}
+
 func effectiveParentTable(stmt *gorm.Statement) string {
 	if stmt == nil {
 		return clause.CurrentTable
@@ -236,12 +293,8 @@ func effectiveParentTable(stmt *gorm.Statement) string {
 		}
 	}
 	if stmt.TableExpr != nil {
-		if m := quotedTableAliasRegexp.FindStringSubmatch(stmt.TableExpr.SQL); len(m) == 5 {
-			for _, g := range m[1:] {
-				if g != "" {
-					return g
-				}
-			}
+		if alias := extractTableExprAlias(stmt.TableExpr.SQL); alias != "" {
+			return alias
 		}
 	}
 	return clause.CurrentTable
@@ -320,13 +373,35 @@ type tableAliasBuilder struct {
 	tableAlias string
 }
 
-func (t *tableAliasBuilder) WriteQuoted(field any) {
-	if col, ok := field.(clause.Column); ok && col.Table == clause.CurrentTable {
-		col.Table = t.tableAlias
-		t.Builder.WriteQuoted(col)
-		return
+func rewriteCurrentTableValue(v any, tableAlias string) any {
+	switch val := v.(type) {
+	case clause.Column:
+		if val.Table == clause.CurrentTable {
+			val.Table = tableAlias
+		}
+		return val
+	case clause.Table:
+		if val.Name == clause.CurrentTable {
+			val.Name = tableAlias
+		}
+		return val
+	case clause.Expression:
+		return &aliasedExpr{expr: val, tableAlias: tableAlias}
+	default:
+		return v
 	}
-	t.Builder.WriteQuoted(field)
+}
+
+func (t *tableAliasBuilder) WriteQuoted(field any) {
+	t.Builder.WriteQuoted(rewriteCurrentTableValue(field, t.tableAlias))
+}
+
+func (t *tableAliasBuilder) AddVar(writer clause.Writer, vars ...any) {
+	rewritten := make([]any, len(vars))
+	for i, v := range vars {
+		rewritten[i] = rewriteCurrentTableValue(v, t.tableAlias)
+	}
+	t.Builder.AddVar(writer, rewritten...)
 }
 
 type aliasedExpr struct {
@@ -338,9 +413,19 @@ func (a *aliasedExpr) Build(builder clause.Builder) {
 	a.expr.Build(&tableAliasBuilder{Builder: builder, tableAlias: a.tableAlias})
 }
 
+type aliasedWhereExpr struct {
+	tableAlias string
+	where      clause.Where
+}
+
+func (a *aliasedWhereExpr) Build(builder clause.Builder) {
+	writeByte(builder, '(')
+	a.where.Build(&tableAliasBuilder{Builder: builder, tableAlias: a.tableAlias})
+	writeByte(builder, ')')
+}
+
 type existsExpr struct {
 	rel          *schema.Relationship
-	db           *gorm.DB
 	parentTable  string
 	alias        string
 	joinAlias    string
@@ -351,6 +436,13 @@ type existsExpr struct {
 }
 
 func (e *existsExpr) Build(builder clause.Builder) {
+	stmt, _ := builder.(*gorm.Statement)
+	var db *gorm.DB
+	var stmtCtx context.Context
+	if stmt != nil {
+		db = stmt.DB
+		stmtCtx = stmt.Context
+	}
 	if e.negated {
 		writeSQL(builder, "NOT ")
 	}
@@ -374,7 +466,7 @@ func (e *existsExpr) Build(builder clause.Builder) {
 			}
 		}
 		if !e.unscoped {
-			onExprs = append(onExprs, schemaQueryClauseExprs(e.db, e.rel.JoinTable, e.joinAlias)...)
+			onExprs = append(onExprs, schemaQueryClauseExprs(stmtCtx, db, e.rel.JoinTable, e.joinAlias)...)
 		}
 		writeSQL(builder, " INNER JOIN ")
 		builder.WriteQuoted(clause.Table{Name: e.rel.JoinTable.Table, Alias: e.joinAlias})
@@ -385,7 +477,7 @@ func (e *existsExpr) Build(builder clause.Builder) {
 	}
 
 	if !e.unscoped {
-		whereExprs = append(whereExprs, schemaQueryClauseExprs(e.db, e.rel.FieldSchema, e.alias)...)
+		whereExprs = append(whereExprs, schemaQueryClauseExprs(stmtCtx, db, e.rel.FieldSchema, e.alias)...)
 	}
 	whereExprs = append(whereExprs, e.conditions...)
 	for _, nested := range e.nestedExists {
@@ -435,7 +527,6 @@ func (g *relationGroup) getOrCreateChild(step relationStep, alloc *aliasAllocato
 func (g *relationGroup) toExistsExpr(ctx queryBuildCtx) *existsExpr {
 	expr := &existsExpr{
 		rel:          g.rel,
-		db:           ctx.db,
 		parentTable:  g.parentTable,
 		alias:        g.alias,
 		joinAlias:    g.joinAlias,
@@ -451,7 +542,7 @@ func (g *relationGroup) toExistsExpr(ctx queryBuildCtx) *existsExpr {
 }
 
 type queryBuildCtx struct {
-	db            *gorm.DB
+	stmt          *gorm.Statement
 	rootSchema    *schema.Schema
 	alloc         *aliasAllocator
 	parentTable   string
@@ -461,20 +552,18 @@ type queryBuildCtx struct {
 
 func newQueryBuildCtx(prefix string, stmt *gorm.Statement) queryBuildCtx {
 	parentTable := effectiveParentTable(stmt)
-	var db *gorm.DB
 	var rootSchema *schema.Schema
 	dialectorName := ""
 	unscoped := false
 	if stmt != nil {
-		db = stmt.DB
 		rootSchema = stmt.Schema
 		unscoped = stmt.Unscoped
-		if db != nil && db.Dialector != nil {
-			dialectorName = db.Name()
+		if stmt.DB != nil && stmt.Dialector != nil {
+			dialectorName = stmt.Name()
 		}
 	}
 	return queryBuildCtx{
-		db:            db,
+		stmt:          stmt,
 		rootSchema:    rootSchema,
 		alloc:         newAliasAllocator(prefix, stmt, parentTable),
 		parentTable:   parentTable,
@@ -490,9 +579,6 @@ type whereExpr struct {
 func (w *whereExpr) Build(builder clause.Builder) {
 	stmt, _ := builder.(*gorm.Statement)
 	ctx := newQueryBuildCtx("_rel_", stmt)
-	if stmt != nil && ctx.parentTable != clause.CurrentTable {
-		stmt.Table = ctx.parentTable
-	}
 
 	// Group conditions in Disjunctive Normal Form (OR of AND-branches), matching Spring Data JPA.
 	var branches [][]boundCondition
@@ -538,7 +624,6 @@ func buildAndBranchExpr(branch []boundCondition, ctx queryBuildCtx) clause.Expre
 			alias := ctx.alloc.next()
 			neg := &existsExpr{
 				rel:         leafRel,
-				db:          ctx.db,
 				parentTable: parent.alias,
 				alias:       alias,
 				unscoped:    ctx.unscoped,
@@ -577,17 +662,18 @@ func buildAndBranchExpr(branch []boundCondition, ctx queryBuildCtx) clause.Expre
 	return clause.And(exprs...)
 }
 
-func hasReorderClause(expr clause.Expression) bool {
+func extractReorderedClause(expr clause.Expression) (clause.Expression, bool) {
 	ob, ok := expr.(clause.OrderBy)
 	if !ok {
-		return false
+		return nil, false
 	}
-	for _, col := range ob.Columns {
-		if col.Reorder {
-			return true
+	for i := len(ob.Columns) - 1; i >= 0; i-- {
+		if ob.Columns[i].Reorder {
+			ob.Columns = ob.Columns[i:]
+			return ob, true
 		}
 	}
-	return false
+	return nil, false
 }
 
 func buildOrderByClauseBuilder(
@@ -601,13 +687,12 @@ func buildOrderByClauseBuilder(
 		comp := &compositeOrderExpr{
 			appendPK: appendPK,
 		}
-		switch {
-		case hasReorderClause(later):
+		if reorderedLater, ok := extractReorderedClause(later); ok {
+			comp.later = reorderedLater
+		} else if reorderedVariadic, ok := extractReorderedClause(variadic); ok {
+			comp.variadic = reorderedVariadic
 			comp.later = later
-		case hasReorderClause(variadic):
-			comp.variadic = variadic
-			comp.later = later
-		default:
+		} else {
 			comp.existing = existing
 			comp.parsed = parsed
 			comp.variadic = variadic
@@ -682,9 +767,10 @@ func buildOrderItem(builder clause.Builder, o *orderByQuery, ctx queryBuildCtx) 
 }
 
 func buildOrderSubquery(builder clause.Builder, o *orderByQuery, ctx queryBuildCtx) {
-	// Build a correlated scalar subquery with a deterministic primary-key tiebreaker and LIMIT 1
-	// (or TOP 1 on SQL Server). This preserves parent row cardinality even when a HasOne foreign
-	// key lacks a DB unique constraint and never interferes with caller-supplied FROM / JOIN clauses.
+	// Build a correlated scalar subquery returning at most one row per parent (TOP 1 on SQL Server,
+	// LIMIT 1 otherwise), with a deterministic primary-key tiebreaker when defined. This preserves
+	// parent row cardinality even when a HasOne foreign key lacks a DB unique constraint and never
+	// interferes with caller-supplied FROM / JOIN clauses.
 	curSchema := ctx.rootSchema
 	rels := make([]*schema.Relationship, len(o.relations))
 	aliases := make([]string, len(o.relations))
@@ -708,20 +794,26 @@ func buildOrderSubquery(builder clause.Builder, o *orderByQuery, ctx queryBuildC
 	writeSQL(builder, " FROM ")
 	builder.WriteQuoted(clause.Table{Name: rels[0].FieldSchema.Table, Alias: aliases[0]})
 
+	var db *gorm.DB
+	var stmtCtx context.Context
+	if ctx.stmt != nil {
+		db = ctx.stmt.DB
+		stmtCtx = ctx.stmt.Context
+	}
 	for i := 1; i < len(rels); i++ {
 		writeSQL(builder, " INNER JOIN ")
 		builder.WriteQuoted(clause.Table{Name: rels[i].FieldSchema.Table, Alias: aliases[i]})
 		writeSQL(builder, " ON ")
 		onExprs := buildJoinConditions(rels[i], aliases[i-1], aliases[i])
 		if !ctx.unscoped {
-			onExprs = append(onExprs, schemaQueryClauseExprs(ctx.db, rels[i].FieldSchema, aliases[i])...)
+			onExprs = append(onExprs, schemaQueryClauseExprs(stmtCtx, db, rels[i].FieldSchema, aliases[i])...)
 		}
 		writeAndExprs(builder, onExprs)
 	}
 
 	whereExprs := buildJoinConditions(rels[0], ctx.parentTable, aliases[0])
 	if !ctx.unscoped {
-		whereExprs = append(whereExprs, schemaQueryClauseExprs(ctx.db, rels[0].FieldSchema, aliases[0])...)
+		whereExprs = append(whereExprs, schemaQueryClauseExprs(stmtCtx, db, rels[0].FieldSchema, aliases[0])...)
 	}
 	writeSQL(builder, " WHERE ")
 	writeAndExprs(builder, whereExprs)
@@ -773,12 +865,13 @@ func buildJoinConditions(rel *schema.Relationship, parentTable, targetAlias stri
 	return exprs
 }
 
-func schemaQueryClauseExprs(db *gorm.DB, s *schema.Schema, tableAlias string) []clause.Expression {
+func schemaQueryClauseExprs(stmtCtx context.Context, db *gorm.DB, s *schema.Schema, tableAlias string) []clause.Expression {
 	if len(s.QueryClauses) == 0 {
 		return nil
 	}
 	tmpStmt := gorm.Statement{
 		DB:      db,
+		Context: stmtCtx,
 		Table:   tableAlias,
 		Schema:  s,
 		Clauses: map[string]clause.Clause{},
@@ -791,14 +884,10 @@ func schemaQueryClauseExprs(db *gorm.DB, s *schema.Schema, tableAlias string) []
 		return nil
 	}
 	where, ok := c.Expression.(clause.Where)
-	if !ok {
+	if !ok || len(where.Exprs) == 0 {
 		return nil
 	}
-	exprs := make([]clause.Expression, 0, len(where.Exprs))
-	for _, expr := range where.Exprs {
-		exprs = append(exprs, &aliasedExpr{expr: expr, tableAlias: tableAlias})
-	}
-	return exprs
+	return []clause.Expression{&aliasedWhereExpr{where: where, tableAlias: tableAlias}}
 }
 
 func writeAndExprs(builder clause.Builder, exprs []clause.Expression) {

@@ -46,6 +46,12 @@ type expectedArg struct {
 	sliceOfType bool
 }
 
+type nestedFailKey struct {
+	schema   *schema.Schema
+	s        string
+	remDepth int
+}
+
 type gormQueryBuilder[T any, ID comparable] struct {
 	logger          Logging
 	schema          *schema.Schema
@@ -198,10 +204,22 @@ func (this *gormQueryBuilder[T, ID]) parseFirstCondition(s string) ([]*whereQuer
 	if rest == "" {
 		return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
 	}
-	return this.parseConditionAtSchema(this.schema, nil, whereModes.AND, rest, 0, make(map[string]struct{}))
+	return this.parseConditionAtSchema(
+		this.schema,
+		nil,
+		whereModes.AND,
+		rest,
+		0,
+		make(map[string]struct{}),
+		make(map[nestedFailKey]struct{}),
+	)
 }
 
-func (this *gormQueryBuilder[T, ID]) parseNextConditions(s string, failed map[string]struct{}) ([]*whereQuery, Error) {
+func (this *gormQueryBuilder[T, ID]) parseNextConditions(
+	s string,
+	failed map[string]struct{},
+	nestedFailed map[nestedFailKey]struct{},
+) ([]*whereQuery, Error) {
 	if s == "" {
 		return nil, nil
 	}
@@ -223,7 +241,7 @@ func (this *gormQueryBuilder[T, ID]) parseNextConditions(s string, failed map[st
 		return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
 	}
 
-	res, err := this.parseConditionAtSchema(this.schema, nil, mode, rest, 0, failed)
+	res, err := this.parseConditionAtSchema(this.schema, nil, mode, rest, 0, failed, nestedFailed)
 	if err != nil {
 		failed[s] = struct{}{}
 		return nil, err
@@ -238,7 +256,16 @@ func (this *gormQueryBuilder[T, ID]) parseConditionAtSchema(
 	s string,
 	depth int,
 	failed map[string]struct{},
+	nestedFailed map[nestedFailKey]struct{},
 ) ([]*whereQuery, Error) {
+	var failKey nestedFailKey
+	if depth > 0 {
+		failKey = nestedFailKey{schema: curSchema, s: s, remDepth: maxRelationDepth - depth}
+		if _, knownFail := nestedFailed[failKey]; knownFail {
+			return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
+		}
+	}
+
 	for _, cand := range this.candidatesFor(curSchema) {
 		if !strings.HasPrefix(s, cand.name) {
 			continue
@@ -255,7 +282,7 @@ func (this *gormQueryBuilder[T, ID]) parseConditionAtSchema(
 				if !hasConditionBoundary(afterOp) {
 					continue
 				}
-				tail, err := this.parseNextConditions(afterOp, failed)
+				tail, err := this.parseNextConditions(afterOp, failed, nestedFailed)
 				if err != nil {
 					continue
 				}
@@ -270,7 +297,7 @@ func (this *gormQueryBuilder[T, ID]) parseConditionAtSchema(
 
 			// Try implicit IS operator.
 			if hasConditionBoundary(rest) {
-				tail, err := this.parseNextConditions(rest, failed)
+				tail, err := this.parseNextConditions(rest, failed, nestedFailed)
 				if err == nil {
 					w := &whereQuery{
 						field:     cand.field,
@@ -291,7 +318,7 @@ func (this *gormQueryBuilder[T, ID]) parseConditionAtSchema(
 
 			// 1. Descend into the related schema to filter on a nested field or sub-relation.
 			if rest != "" {
-				if res, err := this.parseConditionAtSchema(cand.rel.FieldSchema, nextPath, mode, rest, depth+1, failed); err == nil {
+				if res, err := this.parseConditionAtSchema(cand.rel.FieldSchema, nextPath, mode, rest, depth+1, failed, nestedFailed); err == nil {
 					return res, nil
 				}
 			}
@@ -305,7 +332,7 @@ func (this *gormQueryBuilder[T, ID]) parseConditionAtSchema(
 				if !hasConditionBoundary(afterOp) {
 					continue
 				}
-				tail, err := this.parseNextConditions(afterOp, failed)
+				tail, err := this.parseNextConditions(afterOp, failed, nestedFailed)
 				if err != nil {
 					continue
 				}
@@ -319,17 +346,24 @@ func (this *gormQueryBuilder[T, ID]) parseConditionAtSchema(
 		}
 	}
 
+	if depth > 0 {
+		nestedFailed[failKey] = struct{}{}
+	}
 	return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
 }
 
-func (this *gormQueryBuilder[T, ID]) parseOrders(s string, failed map[string]struct{}) ([]*orderByQuery, Error) {
+func (this *gormQueryBuilder[T, ID]) parseOrders(
+	s string,
+	failed map[string]struct{},
+	nestedFailed map[nestedFailKey]struct{},
+) ([]*orderByQuery, Error) {
 	if s == "" {
 		return nil, nil
 	}
 	if _, knownFail := failed[s]; knownFail {
 		return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
 	}
-	res, err := this.parseOrderAtSchema(this.schema, nil, s, 0, failed)
+	res, err := this.parseOrderAtSchema(this.schema, nil, s, 0, failed, nestedFailed)
 	if err != nil {
 		failed[s] = struct{}{}
 		return nil, err
@@ -343,7 +377,16 @@ func (this *gormQueryBuilder[T, ID]) parseOrderAtSchema(
 	s string,
 	depth int,
 	failed map[string]struct{},
+	nestedFailed map[nestedFailKey]struct{},
 ) ([]*orderByQuery, Error) {
+	var failKey nestedFailKey
+	if depth > 0 {
+		failKey = nestedFailKey{schema: curSchema, s: s, remDepth: maxRelationDepth - depth}
+		if _, knownFail := nestedFailed[failKey]; knownFail {
+			return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
+		}
+	}
+
 	var toManyErr Error
 
 	for _, cand := range this.candidatesFor(curSchema) {
@@ -355,20 +398,20 @@ func (this *gormQueryBuilder[T, ID]) parseOrderAtSchema(
 		if cand.field != nil {
 			// Explicit Asc.
 			if strings.HasPrefix(rest, dirAsc) {
-				if tail, err := this.parseOrders(rest[len(dirAsc):], failed); err == nil {
+				if tail, err := this.parseOrders(rest[len(dirAsc):], failed, nestedFailed); err == nil {
 					o := &orderByQuery{field: cand.field, relations: relPath, order: orderSortings.ASC}
 					return append([]*orderByQuery{o}, tail...), nil
 				}
 			}
 			// Explicit Desc.
 			if strings.HasPrefix(rest, dirDesc) {
-				if tail, err := this.parseOrders(rest[len(dirDesc):], failed); err == nil {
+				if tail, err := this.parseOrders(rest[len(dirDesc):], failed, nestedFailed); err == nil {
 					o := &orderByQuery{field: cand.field, relations: relPath, order: orderSortings.DESC}
 					return append([]*orderByQuery{o}, tail...), nil
 				}
 			}
 			// Implicit Asc.
-			if tail, err := this.parseOrders(rest, failed); err == nil {
+			if tail, err := this.parseOrders(rest, failed, nestedFailed); err == nil {
 				o := &orderByQuery{field: cand.field, relations: relPath, order: orderSortings.ASC}
 				return append([]*orderByQuery{o}, tail...), nil
 			}
@@ -384,7 +427,7 @@ func (this *gormQueryBuilder[T, ID]) parseOrderAtSchema(
 				nextPath := make([]relationStep, len(relPath)+1)
 				copy(nextPath, relPath)
 				nextPath[len(relPath)] = newRelationStep(cand.rel)
-				if res, err := this.parseOrderAtSchema(cand.rel.FieldSchema, nextPath, rest, depth+1, failed); err == nil {
+				if res, err := this.parseOrderAtSchema(cand.rel.FieldSchema, nextPath, rest, depth+1, failed, nestedFailed); err == nil {
 					return res, nil
 				}
 			}
@@ -394,11 +437,14 @@ func (this *gormQueryBuilder[T, ID]) parseOrderAtSchema(
 	if toManyErr != nil {
 		return nil, toManyErr
 	}
+	if depth > 0 {
+		nestedFailed[failKey] = struct{}{}
+	}
 	return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
 }
 
 func (this *gormQueryBuilder[T, ID]) Build(function *reflect.StructField) (*gormQuery[T, ID], Error) {
-	if this.schemaErr != nil {
+	if this.schema == nil {
 		return nil, NewWrappedError(illegalArgumentError, this.schemaErr)
 	}
 
@@ -448,7 +494,7 @@ func (this *gormQueryBuilder[T, ID]) Build(function *reflect.StructField) (*gorm
 
 	// 5. Parse Orders.
 	if orderStr != "" {
-		orders, err := this.parseOrders(orderStr, make(map[string]struct{}))
+		orders, err := this.parseOrders(orderStr, make(map[string]struct{}), make(map[nestedFailKey]struct{}))
 		if err != nil {
 			return nil, err
 		}
@@ -611,10 +657,7 @@ func (this *gormQuery[T, ID]) Query(txProvider func() GormTransactional) func(in
 				for _, q := range variadic {
 					txDB = q(txDB)
 				}
-				if alias := effectiveParentTable(txDB.Statement); alias != clause.CurrentTable {
-					txDB.Statement.Table = alias
-				}
-				return txDB
+				return txDB.Scopes(syncParentTableAlias)
 			}
 
 			var existingOrder clause.Expression
@@ -634,17 +677,13 @@ func (this *gormQuery[T, ID]) Query(txProvider func() GormTransactional) func(in
 				}
 			}
 
-			if alias := effectiveParentTable(txDB.Statement); alias != clause.CurrentTable {
-				txDB.Statement.Table = alias
-			}
-
 			// Install a ClauseBuilder on ORDER BY so later .Scopes(...) calling Order, Table, or
 			// Unscoped all merge cleanly and relation orders render from the final statement.
 			txDB.Statement.Clauses[orderByClauseName] = clause.Clause{
 				Name:    orderByClauseName,
 				Builder: buildOrderByClauseBuilder(existingOrder, variadicOrder, this.orders, appendPK),
 			}
-			return txDB
+			return txDB.Scopes(syncParentTableAlias)
 		})
 
 		if output == reflect.TypeFor[*gorm.DB]() {

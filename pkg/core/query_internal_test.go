@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -126,8 +127,17 @@ func TestInternalEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected gorm open err: %v", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("unexpected sql.DB err: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := sqlDB.Close(); closeErr != nil {
+			t.Errorf("failed closing sqlite pool: %v", closeErr)
+		}
+	})
 	db.Dialector = sqlServerStubDialector{Dialector: db.Dialector}
-	stmt := &gorm.Statement{DB: db, ConnPool: db.ConnPool, Table: "parents", Schema: qb.schema}
+	stmt := &gorm.Statement{DB: db, ConnPool: db.ConnPool, Context: context.Background(), Table: "parents", Schema: qb.schema}
 	rel := qb.schema.Relationships.Relations["Child"]
 	childNameField := rel.FieldSchema.FieldsByName["Name"]
 	order := &orderByQuery{
@@ -154,20 +164,67 @@ func TestInternalEdgeCases(t *testing.T) {
 		t.Fatalf("expected DESC in direct compositeOrderExpr, got %q", stmtDirect.SQL.String())
 	}
 
-	// 3. hasReorderClause non-OrderBy branch + tableAliasBuilder passthrough.
-	if hasReorderClause(clause.Expr{SQL: "x"}) {
+	// 3. extractReorderedClause non-OrderBy branch + tableAliasBuilder WriteQuoted & AddVar rewrites.
+	if _, ok := extractReorderedClause(clause.Expr{SQL: "x"}); ok {
 		t.Fatal("expected false for non-OrderBy expression")
 	}
 	tab := &tableAliasBuilder{Builder: stmtDirect, tableAlias: "a"}
+	tab.WriteQuoted(clause.Table{Name: clause.CurrentTable})
 	tab.WriteQuoted(clause.Table{Name: "parents"})
+	tab.AddVar(stmtDirect,
+		clause.Column{Table: clause.CurrentTable, Name: "col_b"},
+		clause.Table{Name: clause.CurrentTable},
+		clause.Eq{Column: clause.Column{Table: clause.CurrentTable, Name: "x"}, Value: 1},
+		"plain_val",
+	)
+	if !strings.Contains(stmtDirect.SQL.String(), "`a`.`col_b`") {
+		t.Fatalf("expected rewritten CurrentTable column in AddVar, got %q", stmtDirect.SQL.String())
+	}
 
-	// 4. schemaQueryClauseExprs non-WHERE and non-clause.Where guards.
+	// 4. syncParentTableAlias with nil Schema, empty Table with existing Schema, and TableExpr without alias.
+	p := parent{}
+	syncDB := db.Session(&gorm.Session{NewDB: true}).Model(&p).
+		Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+	syncDB.Statement.Schema = nil
+	syncDB.Statement.Table = ""
+	syncParentTableAlias(syncDB)
+	if syncDB.Statement.Table != "u" {
+		t.Fatalf("expected Table to be alias 'u', got %q", syncDB.Statement.Table)
+	}
+	fromClause := syncDB.Statement.Clauses["FROM"].Expression.(clause.From)
+	if fromClause.Tables[0].Name != "parents" {
+		t.Fatalf("expected FROM source table 'parents' to be preserved, got %q", fromClause.Tables[0].Name)
+	}
+
+	syncEmptyTable := db.Session(&gorm.Session{NewDB: true}).Model(&p).
+		Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+	syncEmptyTable.Statement.Schema = qb.schema
+	syncEmptyTable.Statement.Table = ""
+	syncParentTableAlias(syncEmptyTable)
+	if syncEmptyTable.Statement.Table != "u" {
+		t.Fatalf("expected Table 'u', got %q", syncEmptyTable.Statement.Table)
+	}
+
+	syncNoAliasExpr := db.Session(&gorm.Session{NewDB: true}).Model(&p).Table("parents")
+	syncParentTableAlias(syncNoAliasExpr)
+	if syncNoAliasExpr.Statement.Table != "parents" {
+		t.Fatalf("expected Table 'parents', got %q", syncNoAliasExpr.Statement.Table)
+	}
+
+	syncExplicit := db.Session(&gorm.Session{NewDB: true}).Model(&p).
+		Clauses(clause.From{Tables: []clause.Table{{Name: "parents_archive"}}})
+	syncParentTableAlias(syncExplicit)
+	if syncExplicit.Statement.Table != "parents_archive" {
+		t.Fatalf("expected Table 'parents_archive', got %q", syncExplicit.Statement.Table)
+	}
+
+	// 5. schemaQueryClauseExprs non-WHERE and non-clause.Where guards.
 	sNoWhere := &schema.Schema{QueryClauses: []clause.Interface{nonWhereQueryClause{}}}
-	if exprs := schemaQueryClauseExprs(db, sNoWhere, "a"); exprs != nil {
+	if exprs := schemaQueryClauseExprs(context.Background(), db, sNoWhere, "a"); exprs != nil {
 		t.Fatalf("expected nil for non-WHERE clause, got %v", exprs)
 	}
 	sBadWhere := &schema.Schema{QueryClauses: []clause.Interface{badWhereExprClause{}}}
-	if exprs := schemaQueryClauseExprs(db, sBadWhere, "a"); exprs != nil {
+	if exprs := schemaQueryClauseExprs(context.Background(), db, sBadWhere, "a"); exprs != nil {
 		t.Fatalf("expected nil for non-clause.Where expression, got %v", exprs)
 	}
 }

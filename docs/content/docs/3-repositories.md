@@ -73,7 +73,7 @@ You can traverse relationship fields directly in method names (including multi-l
 * **1-to-many (`HasMany`) & `Many2Many`:** `findAnyByAddressesZipCode(string)`, `findAnyByAddressesZipCodeIn([]string)`, `findAnyByTagsNameIn([]string)`
 * **Multi-level nested paths:** `findAnyByOrdersStatusAndOrdersItemsSku(string, string)`
 * **Relation existence checks:** `findAnyByAddressIsNull()` (`NOT EXISTS`), `findAnyByAddressesIsNotNull()` (`EXISTS`)
-* **1-to-1 `OrderBy`:** `findAllByNameLikeOrderByAddressZipCodeAsc(string)` (uses a correlated scalar subquery with `LIMIT 1` — and a deterministic primary-key tie-breaker when the related model defines a primary key — so parent rows are never duplicated even without a unique foreign-key constraint; ordering by to-many relationships is rejected at startup)
+* **1-to-1 `OrderBy`:** `findAllByNameLikeOrderByAddressZipCodeAsc(string)` (uses a one-row correlated scalar subquery — `TOP 1` on SQL Server, `LIMIT 1` otherwise — with a deterministic primary-key tie-breaker when the related model defines a primary key, so parent rows are never duplicated even without a unique foreign-key constraint; ordering by to-many relationships is rejected at startup)
 
 #### `And` vs `Or` Semantics (Spring Data JPA Style)
 

@@ -411,6 +411,138 @@ type PrefixedItemRepository struct {
 	findByName func(string) *PrefixedItem
 }
 
+func openManagedSQLiteDB(cfg *gorm.Config) *gorm.DB {
+	if cfg == nil {
+		cfg = &gorm.Config{}
+	}
+	opened, err := gorm.Open(sqlite.Open("file::memory:"), cfg)
+	Expect(err).NotTo(HaveOccurred())
+	sqlDB, err := opened.DB()
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(sqlDB.Close)
+	return opened
+}
+
+type scopeCtxKey string
+
+const scopeTenantCtxKey scopeCtxKey = "scope_tenant"
+
+// OrAndCtxSoftDelete mimics a QueryClausesInterface that emits an OR expression,
+// compares CurrentTable columns via AddVar, and reads stmt.Context.
+type OrAndCtxSoftDelete uint
+
+type orAndCtxClause struct {
+	field *schema.Field
+}
+
+func (o orAndCtxClause) Name() string               { return "" }
+func (o orAndCtxClause) Build(clause.Builder)       {}
+func (o orAndCtxClause) MergeClause(*clause.Clause) {}
+
+func (o orAndCtxClause) ModifyStatement(stmt *gorm.Statement) {
+	if stmt.Unscoped {
+		return
+	}
+	// Column-to-column comparison passing clause.Column{Table: CurrentTable} through AddVar:
+	stmt.AddClause(clause.Where{Exprs: []clause.Expression{
+		clause.Eq{
+			Column: clause.Column{Table: clause.CurrentTable, Name: "ver_a"},
+			Value:  clause.Column{Table: clause.CurrentTable, Name: "ver_b"},
+		},
+	}})
+	// OR predicate: is_del = 0 OR is_del IS NULL (must be parenthesized inside child correlation!)
+	stmt.AddClause(clause.Where{Exprs: []clause.Expression{
+		clause.Or(
+			clause.Eq{Column: clause.Column{Table: clause.CurrentTable, Name: o.field.DBName}, Value: uint(0)},
+			clause.Eq{Column: clause.Column{Table: clause.CurrentTable, Name: o.field.DBName}, Value: nil},
+		),
+	}})
+	// Optional context filter read from stmt.Context:
+	if stmt.Context != nil {
+		if tenant, ok := stmt.Context.Value(scopeTenantCtxKey).(string); ok && tenant != "" {
+			stmt.AddClause(clause.Where{Exprs: []clause.Expression{
+				clause.Eq{Column: clause.Column{Table: clause.CurrentTable, Name: "tenant"}, Value: tenant},
+			}})
+		}
+	}
+}
+
+func (OrAndCtxSoftDelete) QueryClauses(f *schema.Field) []clause.Interface {
+	return []clause.Interface{orAndCtxClause{field: f}}
+}
+
+//nolint:govet // Test entity
+type CtxChild struct {
+	ID          uint
+	CtxParentID uint
+	Label       string
+	Tenant      string
+	VerA        int
+	VerB        int
+	IsDel       *OrAndCtxSoftDelete
+}
+
+//nolint:govet // Test entity
+type CtxParent struct {
+	ID       uint
+	Name     string
+	Child    CtxChild
+	Children []CtxChild
+}
+
+type CtxParentRepository struct {
+	OrmRepository[CtxParent, uint]
+
+	findAnyByChildrenIsNotNull             func(...OrmQueryFunc) []CtxParent
+	queryAllByNameLikeOrderByChildLabelAsc func(string) *gorm.DB
+}
+
+//nolint:govet // Test entity
+type NestedOverlapNode struct {
+	ID   uint
+	Name string
+	AID  *uint
+	AAID *uint
+	A    *NestedOverlapNode `gorm:"foreignKey:AID"`
+	AA   *NestedOverlapNode `gorm:"foreignKey:AAID"`
+}
+
+type NestedOverlapNodeRepository struct {
+	OrmRepository[NestedOverlapNode, uint]
+
+	findBadByAAANonExistent        func(string) []NestedOverlapNode
+	findBadByNameOrderByAAAInvalid func(string) []NestedOverlapNode
+}
+
+type customFKNamer struct {
+	schema.NamingStrategy
+}
+
+func (c customFKNamer) ColumnName(table, column string) string {
+	if column == "ParentRef" {
+		return "parent_key"
+	}
+	return c.NamingStrategy.ColumnName(table, column)
+}
+
+type PartialFKChild struct {
+	ID        uint
+	ParentRef uint
+}
+
+//nolint:govet // Test entity
+type PartialSchemaEntity struct {
+	ID    uint
+	Name  string
+	Child PartialFKChild `gorm:"foreignKey:parent_key"`
+}
+
+type PartialSchemaEntityRepository struct {
+	OrmRepository[PartialSchemaEntity, uint]
+
+	findByName func(string) *PartialSchemaEntity
+}
+
 func ptrStr(s string) *string {
 	return &s
 }
@@ -430,13 +562,11 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 	BeforeEach(func() {
 		GetContainer().Reset()
 
-		var err error
-		db, err = gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
+		db = openManagedSQLiteDB(&gorm.Config{
 			Logger: sloggorm.New(
 				sloggorm.WithHandler(GetLogger().Handler()),
 			),
 		})
-		Expect(err).NotTo(HaveOccurred())
 		Expect(db.AutoMigrate(
 			&Country{},
 			&Company{},
@@ -887,8 +1017,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 		It("supports custom soft-delete QueryClausesInterface plugins (e.g. flag-based soft_delete)", func() {
 			GetContainer().Reset()
 
-			flagDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
-			Expect(err).NotTo(HaveOccurred())
+			flagDB := openManagedSQLiteDB(nil)
 			Expect(flagDB.AutoMigrate(&FlagOwner{}, &FlagAnimal{}, &FlagProfile{})).NotTo(HaveOccurred())
 
 			repo := &FlagOwnerRepository{}
@@ -935,11 +1064,14 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			Expect(laterAdditive[1].Name).To(Equal("ActiveB"))
 			Expect(laterAdditive[2].Name).To(Equal("Active"))
 
-			// Later scope with explicit Reorder: true replaces generated relation order.
+			// Later scope with explicit Reorder: true (even mid-slice after an earlier column) replaces prior and generated orders.
 			var laterReorder []FlagOwner
 			Expect(repo.queryAllByNameLikeOrderByFlagProfileLabelAsc("%").
 				Scopes(func(d *gorm.DB) *gorm.DB {
-					return d.Order(clause.OrderByColumn{Column: clause.Column{Name: "name"}, Reorder: true})
+					return d.Clauses(clause.OrderBy{Columns: []clause.OrderByColumn{
+						{Column: clause.Column{Name: "id"}, Desc: true},
+						{Column: clause.Column{Name: "name"}, Reorder: true},
+					}})
 				}).
 				Find(&laterReorder).Error).NotTo(HaveOccurred())
 			Expect(laterReorder).To(HaveLen(3))
@@ -959,8 +1091,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 		It("preserves driver.Valuer conversion errors on Is and Not predicates", func() {
 			GetContainer().Reset()
 
-			valDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
-			Expect(err).NotTo(HaveOccurred())
+			valDB := openManagedSQLiteDB(nil)
 			Expect(valDB.AutoMigrate(&ValuerEntity{})).NotTo(HaveOccurred())
 
 			repo := &ValuerEntityRepository{}
@@ -988,8 +1119,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 		It("keeps qualified names for anonymous embedded structs with embeddedPrefix while preserving gorm.Model shorthand", func() {
 			GetContainer().Reset()
 
-			prefDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
-			Expect(err).NotTo(HaveOccurred())
+			prefDB := openManagedSQLiteDB(nil)
 			Expect(prefDB.AutoMigrate(&PrefixedEmbedPerson{})).NotTo(HaveOccurred())
 
 			repo := &PrefixedEmbedPersonRepository{}
@@ -1074,8 +1204,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 		It("handles embedded pointer structs, direct-field shadowing, and invalid entity schema errors", func() {
 			GetContainer().Reset()
 
-			localDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
-			Expect(err).NotTo(HaveOccurred())
+			localDB := openManagedSQLiteDB(nil)
 			Expect(localDB.AutoMigrate(&ShadowedEntity{})).NotTo(HaveOccurred())
 
 			shadowRepo := &ShadowedEntityRepository{}
@@ -1106,10 +1235,9 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 		It("honors custom NamingStrategy table prefixes", func() {
 			GetContainer().Reset()
 
-			prefixedDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
+			prefixedDB := openManagedSQLiteDB(&gorm.Config{
 				NamingStrategy: schema.NamingStrategy{TablePrefix: "app_"},
 			})
-			Expect(err).NotTo(HaveOccurred())
 			Expect(prefixedDB.AutoMigrate(&PrefixedItem{})).NotTo(HaveOccurred())
 
 			repo := &PrefixedItemRepository{}
@@ -1173,8 +1301,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 		It("respects executing DB SetupJoinTable soft-delete metadata", func() {
 			GetContainer().Reset()
 
-			jtDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
-			Expect(err).NotTo(HaveOccurred())
+			jtDB := openManagedSQLiteDB(nil)
 			Expect(jtDB.SetupJoinTable(&Customer{}, "Tags", &CustomerTag{})).NotTo(HaveOccurred())
 			Expect(jtDB.AutoMigrate(&Country{}, &Company{}, &Customer{}, &PrimaryAddress{}, &Address{}, &Order{}, &OrderItem{}, &Tag{}, &Note{}, &CustomerTag{})).NotTo(HaveOccurred())
 
@@ -1201,15 +1328,13 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 		It("uses the executing tenant DB NamingStrategy when routed via GormTransactionalResolver", func() {
 			GetContainer().Reset()
 
-			defaultDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
-			Expect(err).NotTo(HaveOccurred())
+			defaultDB := openManagedSQLiteDB(nil)
 
-			tenantDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
+			tenantDB := openManagedSQLiteDB(&gorm.Config{
 				NamingStrategy: tenantNamingStrategy{
 					NamingStrategy: schema.NamingStrategy{TablePrefix: "tenant_"},
 				},
 			})
-			Expect(err).NotTo(HaveOccurred())
 			Expect(tenantDB.AutoMigrate(&Country{}, &Company{}, &Customer{}, &PrimaryAddress{}, &Address{}, &Order{}, &OrderItem{}, &Tag{}, &Note{})).NotTo(HaveOccurred())
 
 			Expect(tenantDB.Create(&Customer{
@@ -1235,8 +1360,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 		It("discovers and keeps separate embedded relationships with the same bare name", func() {
 			GetContainer().Reset()
 
-			embDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
-			Expect(err).NotTo(HaveOccurred())
+			embDB := openManagedSQLiteDB(nil)
 			Expect(embDB.AutoMigrate(&Country{}, &ShipmentCustomer{})).NotTo(HaveOccurred())
 
 			repo := &ShipmentCustomerRepository{}
@@ -1276,17 +1400,152 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 		It("memoizes failed suffixes for overlapping field prefixes without exponential backtracking", func() {
 			GetContainer().Reset()
 
-			ovDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
-			Expect(err).NotTo(HaveOccurred())
+			ovDB := openManagedSQLiteDB(nil)
 
 			repo := &OverlapEntityRepository{}
+			nestedRepo := &NestedOverlapNodeRepository{}
 			AddBeamFor(ovDB)
 			AddBeamFor(repo)
+			AddBeamFor(nestedRepo)
 			GetContainer().EnableScanning()
 			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
 
 			Expect(repo.findBadByNameOrderByNameAscNameAscNameAscNameAscInvalid).To(BeNil())
 			Expect(repo.findBadByNameIsAndNameIsAndInvalid).To(BeNil())
+			Expect(nestedRepo.findBadByAAANonExistent).To(BeNil())
+			Expect(nestedRepo.findBadByNameOrderByAAAInvalid).To(BeNil())
+		})
+
+		It("preserves FROM source table and qualifies QueryFields projections when a later scope aliases FROM", func() {
+			GetContainer().Reset()
+
+			qfDB := openManagedSQLiteDB(&gorm.Config{QueryFields: true})
+			Expect(qfDB.AutoMigrate(&Country{}, &Company{}, &Customer{}, &PrimaryAddress{}, &Address{}, &Order{}, &OrderItem{}, &Tag{}, &Note{})).NotTo(HaveOccurred())
+
+			repo := &CustomerRepository{}
+			AddBeamFor(qfDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			Expect(qfDB.Create(&Customer{
+				Name:    "Alice",
+				Code:    "A1",
+				Address: PrimaryAddress{City: "Paris", ZipCode: "75001", Country: "FR"},
+			}).Error).NotTo(HaveOccurred())
+			Expect(qfDB.Create(&Customer{
+				Name:    "Carol",
+				Code:    "C1",
+				Address: PrimaryAddress{City: "Paris", ZipCode: "75008", Country: "FR"},
+			}).Error).NotTo(HaveOccurred())
+
+			// Later scope adds clause.From with Name: clause.CurrentTable and Alias: "u" -> must preserve FROM customers u!
+			var rowsCurrent []Customer
+			Expect(repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+				}).
+				Find(&rowsCurrent).Error).NotTo(HaveOccurred())
+			Expect(rowsCurrent).To(HaveLen(2))
+			Expect(rowsCurrent[0].Name).To(Equal("Carol"))
+
+			// Variadic clause.From with Name: clause.CurrentTable and Alias: "u" on non-order query too
+			varRes := repo.findAnyByAddressZipCode("75001", func(d *gorm.DB) *gorm.DB {
+				return d.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+			})
+			Expect(varRes).To(HaveLen(1))
+			Expect(varRes[0].Name).To(Equal("Alice"))
+
+			// Later scope with explicit table name + alias
+			var rowsExplicit []Customer
+			Expect(repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Clauses(clause.From{Tables: []clause.Table{{Name: "customers", Alias: "u"}}})
+				}).
+				Find(&rowsExplicit).Error).NotTo(HaveOccurred())
+			Expect(rowsExplicit).To(HaveLen(2))
+			Expect(rowsExplicit[0].Name).To(Equal("Carol"))
+		})
+
+		It("parenthesizes model QueryClauses with OR, rewrites AddVar CurrentTable columns, and propagates Context", func() {
+			GetContainer().Reset()
+
+			ctxDB := openManagedSQLiteDB(nil)
+			Expect(ctxDB.AutoMigrate(&CtxParent{}, &CtxChild{})).NotTo(HaveOccurred())
+
+			repo := &CtxParentRepository{}
+			AddBeamFor(ctxDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			delOne := OrAndCtxSoftDelete(1)
+			delZero := OrAndCtxSoftDelete(0)
+
+			// Parent 1: has a matching child with IsDel == nil (OR branch) for tenant "t1", and VerA == VerB.
+			Expect(ctxDB.Create(&CtxParent{
+				Name: "P1",
+				Children: []CtxChild{
+					{Label: "L1", Tenant: "t1", VerA: 5, VerB: 5, IsDel: nil},
+				},
+			}).Error).NotTo(HaveOccurred())
+
+			// Parent 2: has ONLY deleted (IsDel == 1) or mismatched VerA != VerB children -> must NOT match P1's OR branch!
+			Expect(ctxDB.Create(&CtxParent{
+				Name: "P2",
+				Children: []CtxChild{
+					{Label: "L2", Tenant: "t1", VerA: 5, VerB: 5, IsDel: &delOne},
+					{Label: "L3", Tenant: "t1", VerA: 1, VerB: 2, IsDel: &delZero},
+				},
+			}).Error).NotTo(HaveOccurred())
+
+			// Parent 3: active child for tenant "t2".
+			Expect(ctxDB.Create(&CtxParent{
+				Name: "P3",
+				Children: []CtxChild{
+					{Label: "A0", Tenant: "t2", VerA: 3, VerB: 3, IsDel: &delZero},
+				},
+			}).Error).NotTo(HaveOccurred())
+
+			// Without tenant context: P1 and P3 match (P2 does NOT leak via unparenthesized OR!).
+			allMatched := repo.findAnyByChildrenIsNotNull()
+			Expect(allMatched).To(HaveLen(2))
+			Expect([]string{allMatched[0].Name, allMatched[1].Name}).To(ConsistOf("P1", "P3"))
+
+			// With tenant context "t1": only P1 matches.
+			t1Only := repo.findAnyByChildrenIsNotNull(func(d *gorm.DB) *gorm.DB {
+				return d.WithContext(context.WithValue(context.Background(), scopeTenantCtxKey, "t1"))
+			})
+			Expect(t1Only).To(HaveLen(1))
+			Expect(t1Only[0].Name).To(Equal("P1"))
+
+			// Context also propagates into 1-to-1 OrderBy subquery QueryClauses.
+			var orderedT2 []CtxParent
+			Expect(repo.queryAllByNameLikeOrderByChildLabelAsc("%").
+				WithContext(context.WithValue(context.Background(), scopeTenantCtxKey, "t2")).
+				Find(&orderedT2).Error).NotTo(HaveOccurred())
+			Expect(orderedT2).To(HaveLen(3))
+		})
+
+		It("still binds naming-independent methods like findByName when default-namer schema.Parse reports a relation error", func() {
+			GetContainer().Reset()
+
+			partDB := openManagedSQLiteDB(&gorm.Config{
+				NamingStrategy: customFKNamer{},
+			})
+			Expect(partDB.AutoMigrate(&PartialSchemaEntity{}, &PartialFKChild{})).NotTo(HaveOccurred())
+			Expect(partDB.Create(&PartialSchemaEntity{Name: "Works"}).Error).NotTo(HaveOccurred())
+
+			repo := &PartialSchemaEntityRepository{}
+			AddBeamFor(partDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			Expect(repo.findByName).NotTo(BeNil())
+			found := repo.findByName("Works")
+			Expect(found).NotTo(BeNil())
+			Expect(found.Name).To(Equal("Works"))
 		})
 	})
 })

@@ -200,7 +200,7 @@ Rays ORM uses GORM's `schema.Parse` to discover embedded structs (`gorm.Model`, 
 * **1-to-1 / 1-to-many / Many2Many:** `findAnyByAddressZipCode(string)`, `findAnyByAddressesZipCode(string)`, `findAnyByAddressesZipCodeIn([]string)`, `findAnyByTagsNameIn([]string)`
 * **Multi-level nested paths:** `findAnyByOrdersStatusAndOrdersItemsSku(string, string)`
 * **Relation existence:** `findAnyByAddressIsNull()` (`NOT EXISTS`), `findAnyByAddressesIsNotNull()` (`EXISTS`)
-* **1-to-1 `OrderBy`:** `findAllByNameLikeOrderByAddressZipCodeAsc(string)` (uses a correlated scalar subquery with `LIMIT 1` so parent rows are never duplicated; ordering by to-many relationships is rejected at startup)
+* **1-to-1 `OrderBy`:** `findAllByNameLikeOrderByAddressZipCodeAsc(string)` (uses a one-row correlated scalar subquery — `TOP 1` on SQL Server, `LIMIT 1` otherwise — so parent rows are never duplicated; ordering by to-many relationships is rejected at startup)
 
 Relationship conditions compile to correlated `EXISTS` subqueries grouped in Disjunctive Normal Form (`OR` of `AND` branches): parent rows are **never duplicated** (pair `Paginate` with a stable unique sort key such as `OrderByIDAsc` for consistent ordering across pages), `And` on the same relation matches the **same child record**, `Or` across relation branches (`findAnyByAddressesCityOrAddressesZipCode`) can match the **same or another child record** (while mixing a parent predicate like `findAnyByNameOrAddressesZipCode` still includes parents with zero related rows when the parent predicate matches), and soft-deleted child or join-table records are excluded unless `WithUnscoped()` is used. Pass `WithPreload(...)` via `...OrmQueryFunc` to hydrate associations.
 
