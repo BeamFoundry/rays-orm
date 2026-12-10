@@ -1478,6 +1478,18 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 				Take(&destWithPK).Error).NotTo(HaveOccurred())
 			Expect(destWithPK.Name).To(Equal("Alice"))
 
+			// Explicitly qualified caller predicate on customers.id must NOT be rewritten to alias "u".
+			callerPredDest := Customer{Model: gorm.Model{ID: aliceQF.ID}}
+			dryStmt := repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Session(&gorm.Session{DryRun: true}).
+				Where(clause.Eq{Column: clause.Column{Table: "customers", Name: "id"}, Value: aliceQF.ID}).
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+				}).
+				Take(&callerPredDest).Statement
+			Expect(dryStmt.SQL.String()).To(ContainSubstring("`customers`.`id` = ?"))
+			Expect(dryStmt.SQL.String()).To(ContainSubstring("`u`.`id` = ?"))
+
 			// TableExpr with bound variables + clause.From{Name: clause.CurrentTable, Alias: "u"} must preserve TableExpr and vars!
 			var rowsSubquery []Customer
 			Expect(repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -229,9 +230,27 @@ func TestInternalEdgeCases(t *testing.T) {
 		t.Fatalf("expected Table 'parents_archive', got %q", syncExplicit.Statement.Table)
 	}
 
-	// 5. rewritePrimaryKeyWhereAlias guards (nil schema, missing WHERE).
+	// 5. rewritePrimaryKeyWhereAlias guards (nil schema, missing WHERE, zero PK, non-Eq/mismatched trailing expr).
 	rewritePrimaryKeyWhereAlias(&gorm.Statement{}, "parents", "u")
-	rewritePrimaryKeyWhereAlias(&gorm.Statement{Schema: qb.schema, Clauses: map[string]clause.Clause{}}, "parents", "u")
+	pVal := reflect.ValueOf(parent{ID: 42})
+	rewritePrimaryKeyWhereAlias(&gorm.Statement{Schema: qb.schema, ReflectValue: pVal, Clauses: map[string]clause.Clause{}}, "parents", "u")
+	rewritePrimaryKeyWhereAlias(&gorm.Statement{
+		Schema:       qb.schema,
+		ReflectValue: reflect.ValueOf(parent{}),
+		Clauses:      map[string]clause.Clause{"WHERE": {Expression: clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "1=1"}}}}},
+	}, "parents", "u")
+	rewritePrimaryKeyWhereAlias(&gorm.Statement{
+		Schema:       qb.schema,
+		ReflectValue: pVal,
+		Clauses:      map[string]clause.Clause{"WHERE": {Expression: clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "1=1"}}}}},
+	}, "parents", "u")
+	rewritePrimaryKeyWhereAlias(&gorm.Statement{
+		Schema:       qb.schema,
+		ReflectValue: pVal,
+		Clauses: map[string]clause.Clause{"WHERE": {Expression: clause.Where{Exprs: []clause.Expression{
+			clause.Eq{Column: clause.Column{Table: "other", Name: "id"}, Value: uint(42)},
+		}}}},
+	}, "parents", "u")
 
 	// 6. schemaQueryClauseExprs non-WHERE and non-clause.Where guards.
 	sNoWhere := &schema.Schema{QueryClauses: []clause.Interface{nonWhereQueryClause{}}}

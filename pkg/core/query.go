@@ -309,38 +309,49 @@ func buildSelectClauseBuilder(prev clause.ClauseBuilder) clause.ClauseBuilder {
 }
 
 func rewritePrimaryKeyWhereAlias(stmt *gorm.Statement, prevTable, alias string) {
-	if stmt.Schema == nil {
+	if stmt.Schema == nil || !stmt.ReflectValue.IsValid() ||
+		stmt.ReflectValue.Kind() != reflect.Struct || stmt.ReflectValue.Type() != stmt.Schema.ModelType {
 		return
 	}
 	where, ok := stmt.Clauses["WHERE"].Expression.(clause.Where)
 	if !ok {
 		return
 	}
-	pkNames := make(map[string]struct{}, len(stmt.Schema.PrimaryFields))
+	type destPK struct {
+		val    any
+		dbName string
+	}
+	var expected []destPK
 	for _, pk := range stmt.Schema.PrimaryFields {
-		pkNames[pk.DBName] = struct{}{}
-	}
-	rewritten := false
-	exprs := make([]clause.Expression, len(where.Exprs))
-	for i, expr := range where.Exprs {
-		if eq, ok := expr.(clause.Eq); ok {
-			if col, ok := eq.Column.(clause.Column); ok && col.Table == prevTable {
-				if _, isPK := pkNames[col.Name]; isPK {
-					col.Table = alias
-					eq.Column = col
-					expr = eq
-					rewritten = true
-				}
-			}
+		if v, isZero := pk.ValueOf(stmt.Context, stmt.ReflectValue); !isZero {
+			expected = append(expected, destPK{dbName: pk.DBName, val: v})
 		}
-		exprs[i] = expr
 	}
-	if rewritten {
-		where.Exprs = exprs
-		c := stmt.Clauses["WHERE"]
-		c.Expression = where
-		stmt.Clauses["WHERE"] = c
+	if len(expected) == 0 || len(where.Exprs) < len(expected) {
+		return
 	}
+
+	// BuildQuerySQL appends destination primary-key predicates as a contiguous suffix of where.Exprs.
+	start := len(where.Exprs) - len(expected)
+	exprs := make([]clause.Expression, len(where.Exprs))
+	copy(exprs, where.Exprs)
+	for i, exp := range expected {
+		eq, ok := exprs[start+i].(clause.Eq)
+		if !ok {
+			return
+		}
+		col, ok := eq.Column.(clause.Column)
+		if !ok || col.Table != prevTable || col.Name != exp.dbName || !reflect.DeepEqual(eq.Value, exp.val) {
+			return
+		}
+		col.Table = alias
+		eq.Column = col
+		exprs[start+i] = eq
+	}
+	where.Exprs = exprs
+	c := stmt.Clauses["WHERE"]
+	c.Expression = where
+	stmt.Clauses["WHERE"] = c
 }
 
 func effectiveParentTable(stmt *gorm.Statement) string {
