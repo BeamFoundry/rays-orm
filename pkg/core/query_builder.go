@@ -26,6 +26,7 @@ const (
 	orderByKeyword       = "OrderBy"
 	dirAsc               = "Asc"
 	dirDesc              = "Desc"
+	selectClauseName     = "SELECT"
 	orderByClauseName    = "ORDER BY"
 )
 
@@ -56,6 +57,7 @@ type gormQueryBuilder[T any, ID comparable] struct {
 	logger          Logging
 	schema          *schema.Schema
 	schemaErr       error
+	parseCache      *sync.Map
 	candidatesCache map[*schema.Schema][]matchCandidate
 	operators       []operatorToken
 	nullOperators   []operatorToken
@@ -63,10 +65,11 @@ type gormQueryBuilder[T any, ID comparable] struct {
 
 func (this gormQueryBuilder[T, ID]) New(logger Logging) *gormQueryBuilder[T, ID] {
 	this.logger = logger
+	this.parseCache = &sync.Map{}
 	this.candidatesCache = make(map[*schema.Schema][]matchCandidate)
 
 	var model T
-	this.schema, this.schemaErr = schema.Parse(&model, &sync.Map{}, schema.NamingStrategy{})
+	this.schema, this.schemaErr = schema.Parse(&model, this.parseCache, schema.NamingStrategy{})
 
 	opNames := []string{
 		"GreaterThanOrEqual", "LessThanOrEqual",
@@ -99,7 +102,22 @@ func buildOperatorTokens(names []string) []operatorToken {
 	return tokens
 }
 
-func collectRelationships(rels *schema.Relationships) []*schema.Relationship {
+func unwrapRelationElemType(t reflect.Type) (reflect.Type, bool) {
+	toMany := false
+	for {
+		switch t.Kind() {
+		case reflect.Pointer:
+			t = t.Elem()
+		case reflect.Slice, reflect.Array:
+			toMany = true
+			t = t.Elem()
+		default:
+			return t, toMany
+		}
+	}
+}
+
+func collectRelationships(s *schema.Schema, parseCache *sync.Map) []*schema.Relationship {
 	var result []*schema.Relationship
 	seen := make(map[string]struct{})
 	var walk func(r *schema.Relationships)
@@ -121,7 +139,41 @@ func collectRelationships(rels *schema.Relationships) []*schema.Relationship {
 			walk(sub)
 		}
 	}
-	walk(rels)
+	walk(&s.Relationships)
+
+	// Fallback discovery for relationship fields skipped when default-namer schema.Parse stops
+	// early on a naming-strategy-dependent foreign key; live references resolve from stmt.Schema.
+	for _, f := range s.Fields {
+		if f.DBName != "" || !f.StructField.IsExported() {
+			continue
+		}
+		if f.DataType != "" || f.GORMDataType != "" || (!f.Creatable && !f.Updatable && !f.Readable) {
+			continue
+		}
+		elemType, toMany := unwrapRelationElemType(f.FieldType)
+		if elemType.Kind() != reflect.Struct {
+			continue
+		}
+		placeholder := &schema.Relationship{Name: f.Name, Field: f, Schema: s}
+		key := newRelationStep(placeholder).pathKey
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		//nolint:errcheck // Partial child schema is usable for compile-time field discovery; live metadata resolves from stmt.Schema
+		childSchema, _ := schema.Parse(reflect.New(elemType).Interface(), parseCache, schema.NamingStrategy{})
+		switch {
+		case f.TagSettings["MANY2MANY"] != "":
+			placeholder.Type = schema.Many2Many
+		case toMany:
+			placeholder.Type = schema.HasMany
+		default:
+			placeholder.Type = schema.HasOne
+		}
+		placeholder.FieldSchema = childSchema
+		seen[key] = struct{}{}
+		result = append(result, placeholder)
+	}
+
 	return result
 }
 
@@ -148,7 +200,7 @@ func (this *gormQueryBuilder[T, ID]) candidatesFor(s *schema.Schema) []matchCand
 		candidates = append(candidates, matchCandidate{name: name, field: f})
 	}
 
-	for _, rel := range collectRelationships(&s.Relationships) {
+	for _, rel := range collectRelationships(s, this.parseCache) {
 		name := fieldMatchName(s.ModelType, rel.Field)
 		candidates = append(candidates, matchCandidate{name: name, rel: rel})
 	}
@@ -653,11 +705,18 @@ func (this *gormQuery[T, ID]) Query(txProvider func() GormTransactional) func(in
 
 		db = db.Scopes(func(txDB *gorm.DB) *gorm.DB {
 			txDB = txDB.Where(&whereExpr{bound: bound})
+			// Install a SELECT ClauseBuilder so FROM alias syncing runs after all scope waves
+			// (including scopes enqueued by other scopes) have drained and before SELECT/FROM/WHERE build.
+			selClause := txDB.Statement.Clauses[selectClauseName]
+			selClause.Name = selectClauseName
+			selClause.Builder = buildSelectClauseBuilder(selClause.Builder)
+			txDB.Statement.Clauses[selectClauseName] = selClause
+
 			if len(this.orders) == 0 && !appendPK {
 				for _, q := range variadic {
 					txDB = q(txDB)
 				}
-				return txDB.Scopes(syncParentTableAlias)
+				return txDB
 			}
 
 			var existingOrder clause.Expression
@@ -683,7 +742,7 @@ func (this *gormQuery[T, ID]) Query(txProvider func() GormTransactional) func(in
 				Name:    orderByClauseName,
 				Builder: buildOrderByClauseBuilder(existingOrder, variadicOrder, this.orders, appendPK),
 			}
-			return txDB.Scopes(syncParentTableAlias)
+			return txDB
 		})
 
 		if output == reflect.TypeFor[*gorm.DB]() {

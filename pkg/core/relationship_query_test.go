@@ -526,21 +526,28 @@ func (c customFKNamer) ColumnName(table, column string) string {
 }
 
 type PartialFKChild struct {
+	Name      string
 	ID        uint
 	ParentRef uint
 }
 
 //nolint:govet // Test entity
 type PartialSchemaEntity struct {
-	ID    uint
-	Name  string
-	Child PartialFKChild `gorm:"foreignKey:parent_key"`
+	ID       uint
+	Name     string
+	Child    PartialFKChild   `gorm:"foreignKey:parent_key"`
+	Children []PartialFKChild `gorm:"foreignKey:parent_key"`
+	Labels   []Tag            `gorm:"many2many:partial_labels;"`
 }
 
 type PartialSchemaEntityRepository struct {
 	OrmRepository[PartialSchemaEntity, uint]
 
-	findByName func(string) *PartialSchemaEntity
+	findByName                       func(string) *PartialSchemaEntity
+	findByChildName                  func(string) *PartialSchemaEntity
+	findAnyByChildrenName            func(string) []PartialSchemaEntity
+	findAnyByLabelsName              func(string) []PartialSchemaEntity
+	findBadByNameOrderByChildrenName func(string) []PartialSchemaEntity
 }
 
 func ptrStr(s string) *string {
@@ -1438,16 +1445,44 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 				Code:    "C1",
 				Address: PrimaryAddress{City: "Paris", ZipCode: "75008", Country: "FR"},
 			}).Error).NotTo(HaveOccurred())
+			deletedCust := Customer{
+				Name:    "Deleted",
+				Code:    "D1",
+				Address: PrimaryAddress{City: "Paris", ZipCode: "99999", Country: "FR"},
+			}
+			Expect(qfDB.Create(&deletedCust).Error).NotTo(HaveOccurred())
+			Expect(qfDB.Delete(&deletedCust).Error).NotTo(HaveOccurred())
 
-			// Later scope adds clause.From with Name: clause.CurrentTable and Alias: "u" -> must preserve FROM customers u!
+			// Later scope (including a nested scope enqueued by another scope!) adds clause.From
+			// with Name: clause.CurrentTable and Alias: "u" -> preserves FROM customers u and excludes soft-deleted rows!
 			var rowsCurrent []Customer
 			Expect(repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
 				Scopes(func(d *gorm.DB) *gorm.DB {
-					return d.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+					return d.Scopes(func(d2 *gorm.DB) *gorm.DB {
+						return d2.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+					})
 				}).
 				Find(&rowsCurrent).Error).NotTo(HaveOccurred())
 			Expect(rowsCurrent).To(HaveLen(2))
 			Expect(rowsCurrent[0].Name).To(Equal("Carol"))
+
+			// TableExpr with bound variables + clause.From{Name: clause.CurrentTable, Alias: "u"} must preserve TableExpr and vars!
+			var rowsSubquery []Customer
+			Expect(repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Table("(SELECT * FROM customers WHERE custom_code = ?)", "A1").
+				Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}}).
+				Find(&rowsSubquery).Error).NotTo(HaveOccurred())
+			Expect(rowsSubquery).To(HaveLen(1))
+			Expect(rowsSubquery[0].Name).To(Equal("Alice"))
+
+			// Qualified TableExpr (main.customers) + clause.From{Name: clause.CurrentTable, Alias: "u"} preserves qualified source!
+			var rowsQualified []Customer
+			Expect(repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Table("main.customers").
+				Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}}).
+				Find(&rowsQualified).Error).NotTo(HaveOccurred())
+			Expect(rowsQualified).To(HaveLen(2))
+			Expect(rowsQualified[0].Name).To(Equal("Carol"))
 
 			// Variadic clause.From with Name: clause.CurrentTable and Alias: "u" on non-order query too
 			varRes := repo.findAnyByAddressZipCode("75001", func(d *gorm.DB) *gorm.DB {
@@ -1520,21 +1555,29 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			Expect(t1Only[0].Name).To(Equal("P1"))
 
 			// Context also propagates into 1-to-1 OrderBy subquery QueryClauses.
+			// Under tenant "t2", only P3 has a non-NULL label ("A0"); NULLs sort first in SQLite ASC, so P3 must be last.
 			var orderedT2 []CtxParent
 			Expect(repo.queryAllByNameLikeOrderByChildLabelAsc("%").
 				WithContext(context.WithValue(context.Background(), scopeTenantCtxKey, "t2")).
 				Find(&orderedT2).Error).NotTo(HaveOccurred())
 			Expect(orderedT2).To(HaveLen(3))
+			Expect(orderedT2[2].Name).To(Equal("P3"))
 		})
 
-		It("still binds naming-independent methods like findByName when default-namer schema.Parse reports a relation error", func() {
+		It("discovers flat and relationship methods when default-namer schema.Parse reports a custom-namer FK error", func() {
 			GetContainer().Reset()
 
 			partDB := openManagedSQLiteDB(&gorm.Config{
 				NamingStrategy: customFKNamer{},
 			})
-			Expect(partDB.AutoMigrate(&PartialSchemaEntity{}, &PartialFKChild{})).NotTo(HaveOccurred())
-			Expect(partDB.Create(&PartialSchemaEntity{Name: "Works"}).Error).NotTo(HaveOccurred())
+			Expect(partDB.AutoMigrate(&PartialSchemaEntity{}, &PartialFKChild{}, &Tag{})).NotTo(HaveOccurred())
+			lbl := Tag{Name: "lbl1"}
+			Expect(partDB.Create(&lbl).Error).NotTo(HaveOccurred())
+			Expect(partDB.Create(&PartialSchemaEntity{
+				Name:   "Works",
+				Child:  PartialFKChild{Name: "Kid"},
+				Labels: []Tag{lbl},
+			}).Error).NotTo(HaveOccurred())
 
 			repo := &PartialSchemaEntityRepository{}
 			AddBeamFor(partDB)
@@ -1546,6 +1589,15 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			found := repo.findByName("Works")
 			Expect(found).NotTo(BeNil())
 			Expect(found.Name).To(Equal("Works"))
+
+			Expect(repo.findByChildName).NotTo(BeNil())
+			byChild := repo.findByChildName("Kid")
+			Expect(byChild).NotTo(BeNil())
+			Expect(byChild.Name).To(Equal("Works"))
+
+			Expect(repo.findAnyByChildrenName("Kid")).To(HaveLen(1))
+			Expect(repo.findAnyByLabelsName("lbl1")).To(HaveLen(1))
+			Expect(repo.findBadByNameOrderByChildrenName).To(BeNil())
 		})
 	})
 })

@@ -61,6 +61,15 @@ func TestQueryBuilderDefaultNamerFallback(t *testing.T) {
 		t.Fatalf("expected only ID candidate, got %v", cands)
 	}
 
+	type nonStructSliceSample struct {
+		Meta []string
+		ID   uint
+	}
+	qbSlice := gormQueryBuilder[nonStructSliceSample, uint]{}.New(nil)
+	if candsSlice := qbSlice.candidatesFor(qbSlice.schema); len(candsSlice) != 1 || candsSlice[0].name != "ID" {
+		t.Fatalf("expected non-struct slice field to be skipped, got %v", candsSlice)
+	}
+
 	// Verify resolveLiveField and resolveLiveRelation fallback paths.
 	origField := &schema.Field{Name: "Missing", BindNames: []string{"Missing"}}
 	if got := resolveLiveField(nil, origField); got != origField {
@@ -174,46 +183,48 @@ func TestInternalEdgeCases(t *testing.T) {
 	tab.AddVar(stmtDirect,
 		clause.Column{Table: clause.CurrentTable, Name: "col_b"},
 		clause.Table{Name: clause.CurrentTable},
+		clause.Where{Exprs: []clause.Expression{clause.Eq{Column: clause.Column{Table: clause.CurrentTable, Name: "col_c"}, Value: 7}}},
 		clause.Eq{Column: clause.Column{Table: clause.CurrentTable, Name: "x"}, Value: 1},
 		"plain_val",
 	)
 	if !strings.Contains(stmtDirect.SQL.String(), "`a`.`col_b`") {
 		t.Fatalf("expected rewritten CurrentTable column in AddVar, got %q", stmtDirect.SQL.String())
 	}
+	if !strings.Contains(stmtDirect.SQL.String(), "WHERE `a`.`col_c` =") {
+		t.Fatalf("expected clause.Interface dispatch preserving WHERE prefix, got %q", stmtDirect.SQL.String())
+	}
+	ac := &aliasedClause{
+		iface:      clause.Where{Exprs: []clause.Expression{clause.Eq{Column: clause.Column{Table: clause.CurrentTable, Name: "y"}, Value: 2}}},
+		tableAlias: "a",
+	}
+	ac.Build(stmtDirect)
 
-	// 4. syncParentTableAlias with nil Schema, empty Table with existing Schema, and TableExpr without alias.
+	// 4. syncParentTableAlias nil stmt, empty Table with existing Schema, TableExpr with/without alias, and explicit table without alias.
+	if _, a := syncParentTableAlias(nil); a != "" {
+		t.Fatalf("expected empty alias for nil stmt, got %q", a)
+	}
 	p := parent{}
 	syncDB := db.Session(&gorm.Session{NewDB: true}).Model(&p).
 		Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
-	syncDB.Statement.Schema = nil
+	syncDB.Statement.Schema = qb.schema
 	syncDB.Statement.Table = ""
-	syncParentTableAlias(syncDB)
-	if syncDB.Statement.Table != "u" {
-		t.Fatalf("expected Table to be alias 'u', got %q", syncDB.Statement.Table)
+	if _, alias := syncParentTableAlias(syncDB.Statement); alias != "u" {
+		t.Fatalf("expected Table to be alias 'u', got %q", alias)
 	}
 	fromClause := syncDB.Statement.Clauses["FROM"].Expression.(clause.From)
 	if fromClause.Tables[0].Name != "parents" {
 		t.Fatalf("expected FROM source table 'parents' to be preserved, got %q", fromClause.Tables[0].Name)
 	}
 
-	syncEmptyTable := db.Session(&gorm.Session{NewDB: true}).Model(&p).
-		Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
-	syncEmptyTable.Statement.Schema = qb.schema
-	syncEmptyTable.Statement.Table = ""
-	syncParentTableAlias(syncEmptyTable)
-	if syncEmptyTable.Statement.Table != "u" {
-		t.Fatalf("expected Table 'u', got %q", syncEmptyTable.Statement.Table)
-	}
-
 	syncNoAliasExpr := db.Session(&gorm.Session{NewDB: true}).Model(&p).Table("parents")
-	syncParentTableAlias(syncNoAliasExpr)
+	syncParentTableAlias(syncNoAliasExpr.Statement)
 	if syncNoAliasExpr.Statement.Table != "parents" {
 		t.Fatalf("expected Table 'parents', got %q", syncNoAliasExpr.Statement.Table)
 	}
 
 	syncExplicit := db.Session(&gorm.Session{NewDB: true}).Model(&p).
 		Clauses(clause.From{Tables: []clause.Table{{Name: "parents_archive"}}})
-	syncParentTableAlias(syncExplicit)
+	syncParentTableAlias(syncExplicit.Statement)
 	if syncExplicit.Statement.Table != "parents_archive" {
 		t.Fatalf("expected Table 'parents_archive', got %q", syncExplicit.Statement.Table)
 	}

@@ -233,18 +233,18 @@ func extractTableExprAlias(sql string) string {
 	return ""
 }
 
-// syncParentTableAlias runs in a deferred scope wave after all caller scopes and before
-// GORM's BuildQuerySQL constructs SELECT projections (including QueryFields) and SoftDelete
-// filters. It preserves the real FROM source table name before setting Statement.Table to the
-// effective alias so clause.CurrentTable never replaces a source table with its own alias.
-func syncParentTableAlias(txDB *gorm.DB) *gorm.DB {
-	stmt := txDB.Statement
-	if stmt.Schema == nil && stmt.Model != nil {
-		//nolint:errcheck // GORM Parse stores any error on Statement
-		stmt.Parse(stmt.Model)
+// syncParentTableAlias resolves the final FROM alias right before GORM renders SELECT,
+// FROM, WHERE, and ORDER BY. When clause.From references clause.CurrentTable with an alias
+// and no TableExpr is present, it materializes the real source table name so updating
+// Statement.Table to the alias never replaces the source with its own alias; when TableExpr
+// is present, GORM's FROM builder renders TableExpr (and its bound Vars) verbatim, so
+// clause.CurrentTable is left intact.
+func syncParentTableAlias(stmt *gorm.Statement) (prevTable, alias string) {
+	if stmt == nil {
+		return "", ""
 	}
-
-	sourceTable := stmt.Table
+	prevTable = stmt.Table
+	sourceTable := prevTable
 	if sourceTable == "" && stmt.Schema != nil {
 		sourceTable = stmt.Schema.Table
 	}
@@ -252,7 +252,7 @@ func syncParentTableAlias(txDB *gorm.DB) *gorm.DB {
 	if c, ok := stmt.Clauses["FROM"]; ok {
 		if from, ok := c.Expression.(clause.From); ok && len(from.Tables) > 0 {
 			if from.Tables[0].Alias != "" {
-				if from.Tables[0].Name == "" || from.Tables[0].Name == clause.CurrentTable {
+				if stmt.TableExpr == nil && (from.Tables[0].Name == "" || from.Tables[0].Name == clause.CurrentTable) {
 					tables := make([]clause.Table, len(from.Tables))
 					copy(tables, from.Tables)
 					tables[0].Name = sourceTable
@@ -261,21 +261,49 @@ func syncParentTableAlias(txDB *gorm.DB) *gorm.DB {
 					stmt.Clauses["FROM"] = c
 				}
 				stmt.Table = from.Tables[0].Alias
-				return txDB
+				return prevTable, from.Tables[0].Alias
 			}
 			if from.Tables[0].Name != "" && from.Tables[0].Name != clause.CurrentTable {
 				stmt.Table = from.Tables[0].Name
-				return txDB
+				return prevTable, from.Tables[0].Name
 			}
 		}
 	}
 
 	if stmt.TableExpr != nil {
-		if alias := extractTableExprAlias(stmt.TableExpr.SQL); alias != "" {
+		if alias = extractTableExprAlias(stmt.TableExpr.SQL); alias != "" {
 			stmt.Table = alias
+			return prevTable, alias
 		}
 	}
-	return txDB
+	return prevTable, ""
+}
+
+// buildSelectClauseBuilder installs a ClauseBuilder on SELECT that runs after every scope
+// wave (including scopes enqueued by other scopes) has drained. It synchronizes Statement.Table
+// to the final FROM alias and updates QueryFields/Omits/Joins SELECT column qualifiers before
+// SELECT, FROM, WHERE (including SoftDelete), and ORDER BY are rendered.
+func buildSelectClauseBuilder(prev clause.ClauseBuilder) clause.ClauseBuilder {
+	return func(c clause.Clause, builder clause.Builder) {
+		if stmt, ok := builder.(*gorm.Statement); ok {
+			prevTable, alias := syncParentTableAlias(stmt)
+			if alias != "" && alias != prevTable && prevTable != "" {
+				if sel, ok := c.Expression.(clause.Select); ok && len(sel.Columns) > 0 {
+					cols := make([]clause.Column, len(sel.Columns))
+					copy(cols, sel.Columns)
+					for i := range cols {
+						if cols[i].Table == prevTable {
+							cols[i].Table = alias
+						}
+					}
+					sel.Columns = cols
+					c.Expression = sel
+				}
+			}
+		}
+		c.Builder = prev
+		c.Build(builder)
+	}
 }
 
 func effectiveParentTable(stmt *gorm.Statement) string {
@@ -385,6 +413,8 @@ func rewriteCurrentTableValue(v any, tableAlias string) any {
 			val.Name = tableAlias
 		}
 		return val
+	case clause.Interface:
+		return &aliasedClause{iface: val, tableAlias: tableAlias}
 	case clause.Expression:
 		return &aliasedExpr{expr: val, tableAlias: tableAlias}
 	default:
@@ -402,6 +432,26 @@ func (t *tableAliasBuilder) AddVar(writer clause.Writer, vars ...any) {
 		rewritten[i] = rewriteCurrentTableValue(v, t.tableAlias)
 	}
 	t.Builder.AddVar(writer, rewritten...)
+}
+
+type aliasedClause struct {
+	iface      clause.Interface
+	tableAlias string
+}
+
+func (a *aliasedClause) Name() string {
+	return a.iface.Name()
+}
+
+func (a *aliasedClause) Build(builder clause.Builder) {
+	a.iface.Build(&tableAliasBuilder{Builder: builder, tableAlias: a.tableAlias})
+}
+
+func (a *aliasedClause) MergeClause(c *clause.Clause) {
+	a.iface.MergeClause(c)
+	if c.Expression != nil {
+		c.Expression = &aliasedExpr{expr: c.Expression, tableAlias: a.tableAlias}
+	}
 }
 
 type aliasedExpr struct {
