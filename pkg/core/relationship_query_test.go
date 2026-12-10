@@ -1,0 +1,1292 @@
+package core_test
+
+import (
+	"context"
+	"database/sql/driver"
+	"errors"
+	"time"
+
+	sloggorm "github.com/orandin/slog-gorm"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/schema"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	. "github.com/BeamFoundry/rays-orm/pkg/core"
+	. "github.com/BeamFoundry/rays-orm/pkg/util"
+	. "github.com/BeamFoundry/rays/pkg/lang"
+	. "github.com/BeamFoundry/rays/pkg/testing"
+)
+
+//nolint:govet // Test entity
+type Country struct {
+	ID   uint
+	Code string
+	Name string
+}
+
+//nolint:govet // Test entity
+type Company struct {
+	ID        uint
+	Name      string
+	CountryID *uint
+	Country   *Country
+}
+
+//nolint:govet // Test entity
+type PrimaryAddress struct {
+	gorm.Model
+	CustomerID uint
+	City       string
+	ZipCode    string
+	Country    string
+	Label      *string
+}
+
+//nolint:govet // Test entity
+type Address struct {
+	gorm.Model
+	CustomerID uint
+	City       string
+	ZipCode    string
+	Country    string
+}
+
+//nolint:govet // Test entity
+type OrderItem struct {
+	ID      uint
+	OrderID uint
+	Sku     string
+	Qty     int
+}
+
+//nolint:govet // Test entity
+type Order struct {
+	ID         uint
+	CustomerID uint
+	Status     string
+	Items      []OrderItem
+}
+
+//nolint:govet // Test entity
+type Tag struct {
+	ID   uint
+	Name string
+}
+
+type BillingInfo struct {
+	ZipCode string
+	City    string
+}
+
+type Note struct {
+	OwnerType string
+	Body      string
+	ID        uint
+	OwnerID   uint
+}
+
+type Customer struct {
+	gorm.Model
+	Name      string
+	Code      string `gorm:"column:custom_code"`
+	Nickname  *string
+	Transient string      `gorm:"-"`
+	Billing   BillingInfo `gorm:"embedded;embeddedPrefix:billing_"`
+	CompanyID *uint
+	Company   *Company
+	Address   PrimaryAddress
+	Addresses []Address
+	Orders    []Order
+	Tags      []Tag  `gorm:"many2many:customer_tags;"`
+	Notes     []Note `gorm:"polymorphic:Owner;"`
+}
+
+//nolint:govet // Test entity
+type Employee struct {
+	ID           uint
+	Name         string
+	ManagerID    *uint
+	Manager      *Employee
+	Subordinates []Employee `gorm:"foreignKey:ManagerID"`
+}
+
+//nolint:govet // Test entity
+type PrefixedItem struct {
+	ID   uint
+	Name string
+}
+
+//nolint:govet // Test entity
+type ShadowedEntity struct {
+	ID             uint
+	Billing        BillingInfo  `gorm:"embedded;embeddedPrefix:billing_"`
+	BillingZipCode string       `gorm:"column:direct_billing_zip"`
+	Shipping       *BillingInfo `gorm:"embedded;embeddedPrefix:shipping_"`
+}
+
+type ShadowedEntityRepository struct {
+	OrmRepository[ShadowedEntity, uint]
+
+	findByBillingZipCode  func(string) *ShadowedEntity
+	findByShippingZipCode func(string) *ShadowedEntity
+}
+
+type InvalidEntityRepository struct {
+	OrmRepository[int, int]
+
+	findByID func(int) *int
+}
+
+//nolint:govet // Test entity
+type CustomerTag struct {
+	CustomerID uint           `gorm:"primaryKey"`
+	TagID      uint           `gorm:"primaryKey"`
+	DeletedAt  gorm.DeletedAt `gorm:"index"`
+}
+
+type PostalBlock struct {
+	CountryID *uint
+	Country   *Country
+}
+
+//nolint:govet // Test entity
+type ShipmentCustomer struct {
+	ID       uint
+	Name     string
+	Billing  PostalBlock `gorm:"embedded;embeddedPrefix:billing_"`
+	Shipping PostalBlock `gorm:"embedded;embeddedPrefix:shipping_"`
+}
+
+type ShipmentCustomerRepository struct {
+	OrmRepository[ShipmentCustomer, uint]
+
+	findAnyByBillingCountryCode                                          func(string) []ShipmentCustomer
+	findAnyByShippingCountryCode                                         func(string) []ShipmentCustomer
+	findAnyByBillingCountryCodeAndShippingCountryCode                    func(string, string) []ShipmentCustomer
+	findAnyByBillingCountryCodeAndBillingCountryName                     func(string, string) []ShipmentCustomer
+	findAllByNameLikeOrderByBillingCountryCodeAscShippingCountryCodeDesc func(string) []ShipmentCustomer
+}
+
+type OverlapEntity struct {
+	Name    string
+	NameAsc string
+	NameIs  string
+	ID      uint
+}
+
+type OverlapEntityRepository struct {
+	OrmRepository[OverlapEntity, uint]
+
+	findBadByNameOrderByNameAscNameAscNameAscNameAscInvalid func(string) []OverlapEntity
+	findBadByNameIsAndNameIsAndInvalid                      func(string, string) []OverlapEntity
+}
+
+type tenantNamingStrategy struct {
+	schema.NamingStrategy
+}
+
+func (t tenantNamingStrategy) ColumnName(table, column string) string {
+	if column == "Name" {
+		return "col_name"
+	}
+	return t.NamingStrategy.ColumnName(table, column)
+}
+
+type staticDBTransactional struct {
+	db *gorm.DB
+}
+
+func (s *staticDBTransactional) Start() Error    { return nil }
+func (s *staticDBTransactional) Commit() Error   { return nil }
+func (s *staticDBTransactional) Rollback() Error { return nil }
+func (s *staticDBTransactional) End()            {}
+func (s *staticDBTransactional) SetError(Error)  {}
+func (s *staticDBTransactional) Error() Error    { return nil }
+func (s *staticDBTransactional) Get() *gorm.DB   { return s.db }
+
+type TenantCustomerRepository struct {
+	OrmRepository[Customer, uint]
+
+	tenantTx                                       GormTransactional
+	findAnyByNameAndAddressesZipCodeOrderByNameAsc func(string, string) []Customer
+}
+
+var _ GormTransactionalResolver = &TenantCustomerRepository{}
+
+func (this *TenantCustomerRepository) GormTransactional(_ context.Context) GormTransactional {
+	return this.tenantTx
+}
+
+// FlagDeletedAt mimics gorm.io/plugin/soft_delete's active-flag QueryClausesInterface.
+type FlagDeletedAt uint
+
+type flagSoftDeleteClause struct {
+	field *schema.Field
+}
+
+func (f flagSoftDeleteClause) Name() string               { return "" }
+func (f flagSoftDeleteClause) Build(clause.Builder)       {}
+func (f flagSoftDeleteClause) MergeClause(*clause.Clause) {}
+
+func (f flagSoftDeleteClause) ModifyStatement(stmt *gorm.Statement) {
+	if !stmt.Unscoped {
+		stmt.AddClause(clause.Where{Exprs: []clause.Expression{
+			clause.Eq{Column: clause.Column{Table: clause.CurrentTable, Name: f.field.DBName}, Value: uint(0)},
+		}})
+	}
+}
+
+func (FlagDeletedAt) QueryClauses(f *schema.Field) []clause.Interface {
+	return []clause.Interface{flagSoftDeleteClause{field: f}}
+}
+
+type FlagAnimal struct {
+	Name        string
+	ID          uint
+	FlagOwnerID uint
+	IsDel       FlagDeletedAt
+}
+
+type FlagProfile struct {
+	Label       string
+	ID          uint
+	FlagOwnerID uint
+	IsDel       FlagDeletedAt
+}
+
+//nolint:govet // Test entity
+type FlagOwner struct {
+	ID          uint
+	Name        string
+	FlagProfile FlagProfile
+	FlagAnimals []FlagAnimal
+}
+
+type FlagOwnerRepository struct {
+	OrmRepository[FlagOwner, uint]
+
+	findAnyByFlagAnimalsIsNotNull                 func(...OrmQueryFunc) []FlagOwner
+	findAllByNameLikeOrderByFlagProfileLabelAsc   func(string, ...OrmQueryFunc) []FlagOwner
+	queryAllByNameLikeOrderByFlagProfileLabelAsc  func(string, ...OrmQueryFunc) *gorm.DB
+	findFirstByNameLikeOrderByFlagProfileLabelAsc func(string, ...OrmQueryFunc) *FlagOwner
+}
+
+type ValidatedCode string
+
+func (c ValidatedCode) Value() (driver.Value, error) {
+	if c == "INVALID" {
+		return nil, errors.New("invalid code value")
+	}
+	return string(c), nil
+}
+
+type ValuerEntity struct {
+	Code *ValidatedCode
+	ID   uint
+}
+
+type ValuerEntityRepository struct {
+	OrmRepository[ValuerEntity, uint]
+
+	findAnyByCode    func(ValidatedCode) ([]ValuerEntity, Error)
+	findAnyByCodeNot func(ValidatedCode) ([]ValuerEntity, Error)
+}
+
+type HomeAddr struct {
+	ZipCode string
+}
+
+type WorkAddr struct {
+	ZipCode string
+}
+
+type PrefixedEmbedPerson struct {
+	gorm.Model
+	HomeAddr `gorm:"embedded;embeddedPrefix:home_"`
+	WorkAddr `gorm:"embedded;embeddedPrefix:work_"`
+}
+
+type PrefixedEmbedPersonRepository struct {
+	OrmRepository[PrefixedEmbedPerson, uint]
+
+	findByID              func(uint) *PrefixedEmbedPerson
+	findByHomeAddrZipCode func(string) *PrefixedEmbedPerson
+	findByWorkAddrZipCode func(string) *PrefixedEmbedPerson
+}
+
+type CustomerRepository struct {
+	OrmRepository[Customer, uint]
+
+	// 1-to-1 HasOne (Address)
+	findAnyByAddressZipCode         func(string, ...OrmQueryFunc) []Customer
+	findByAddressZipCode            func(string) *Customer
+	findOneByAddressZipCode         func(string) Optional[*Customer]
+	findAnyByAddressZipCodeIn       func([]string) []Customer
+	findAnyByAddressZipCodeNotIn    func([]string) []Customer
+	findAnyByAddressZipCodeLike     func(string) []Customer
+	findAnyByAddressZipCodeNotLike  func(string) []Customer
+	findAnyByAddressZipCodeNot      func(string) []Customer
+	findAnyByAddressLabelIsNull     func() []Customer
+	findAnyByAddressLabelIsNotNull  func() []Customer
+	findAnyByAddressLabelNotIn      func([]string) []Customer
+	queryAnyByAddressLabelIsNotNull func() *gorm.DB
+	queryAnyByAddressZipCodeNotIn   func([]string) *gorm.DB
+	findAnyByAddressIsNull          func() []Customer
+	findAnyByAddressIsNotNull       func() []Customer
+
+	// 1-to-1 BelongsTo (Company) + prefix disambiguation (CompanyID vs Company)
+	findAnyByCompanyName   func(string) []Customer
+	findAnyByCompanyIsNull func() []Customer
+	findAnyByCompanyID     func(uint) []Customer
+
+	// 1-to-many HasMany (Addresses) + Spring JPA And/Or semantics
+	findAnyByAddressesZipCode                                   func(string, ...OrmQueryFunc) []Customer
+	queryAnyByAddressesZipCode                                  func(string) *gorm.DB
+	findAnyByAddressesZipCodeIn                                 func([]string, ...OrmQueryFunc) []Customer
+	findAnyByAddressesCityAndAddressesZipCode                   func(string, string) []Customer
+	findAnyByAddressesCityOrAddressesZipCode                    func(string, string) []Customer
+	findAnyByAddressesCityAndAddressesZipCodeOrAddressesCountry func(string, string, string) []Customer
+	findAnyByNameOrAddressesZipCode                             func(string, string) []Customer
+	findAnyByAddressesIsNull                                    func() []Customer
+	findAnyByAddressesIsNotNull                                 func() []Customer
+
+	// Multi-level nested & sibling HasMany (Orders -> Items)
+	findAnyByOrdersStatusAndOrdersItemsSku    func(string, string) []Customer
+	findAnyByOrdersStatusAndOrdersItemsIsNull func(string) []Customer
+	findAnyByAddressesZipCodeAndOrdersStatus  func(string, string) []Customer
+
+	// Many2Many (Tags) & Polymorphic HasMany (Notes)
+	findAnyByTagsName   func(string, ...OrmQueryFunc) []Customer
+	findAnyByTagsNameIn func([]string) []Customer
+	findAnyByTagsIsNull func() []Customer
+	findAnyByNotesBody  func(string) []Customer
+
+	// 1-to-1 OrderBy (single, chained, deduplicated, single-row First, variadic & *gorm.DB chaining)
+	findAllByNameLikeOrderByNameAsc                          func(string, ...OrmQueryFunc) []Customer
+	findAllByNameLikeOrderByAddressZipCodeAsc                func(string, ...OrmQueryFunc) []Customer
+	findAllByNameLikeOrderByAddressZipCodeDesc               func(string, ...OrmQueryFunc) []Customer
+	findFirstByNameLikeOrderByAddressZipCodeDesc             func(string, ...OrmQueryFunc) *Customer
+	queryAllByNameLikeOrderByNameAsc                         func(string) *gorm.DB
+	queryAllByNameLikeOrderByAddressZipCodeDesc              func(string) *gorm.DB
+	findAllByNameLikeOrderByCompanyCountryCodeAsc            func(string) []Customer
+	findAllByNameLikeOrderByAddressCityAscAddressZipCodeDesc func(string) []Customer
+
+	// GORM schema.Parse flat-model improvements
+	findByID                func(uint) *Customer
+	findByCreatedAtAfter    func(time.Time) []Customer
+	findByCode              func(string) *Customer
+	findAnyByBillingZipCode func(string) []Customer
+	findAnyByNickname       func(string) []Customer
+	findAnyByNicknameNotIn  func([]string) []Customer
+	findByNickname          func(*string) *Customer
+
+	// Invalid queries that must be rejected at PostConstruct (remain nil)
+	findBadByNameOrderByAddressesZipCode func(string) []Customer
+	findBadByNameOrderByTagsName         func(string) []Customer
+	findBadByTransient                   func(string) []Customer
+	findBadByNameOrderBy                 func(string) []Customer
+	findBadNoReturnByName                func(string)
+	findBy                               func(string) []Customer
+	findByNameAnd                        func(string) []Customer
+	findBadByNameIsAndFoo                func(string) []Customer
+	findBadByAddressIsNullFoo            func() []Customer
+	findBadByAddressIsNullAndFoo         func() []Customer
+}
+
+type EmployeeRepository struct {
+	OrmRepository[Employee, uint]
+
+	findAnyByManagerName        func(string) []Employee
+	findAnyByManagerManagerName func(string) []Employee
+	findAnyBySubordinatesName   func(string) []Employee
+}
+
+type PrefixedItemRepository struct {
+	OrmRepository[PrefixedItem, uint]
+
+	findByName func(string) *PrefixedItem
+}
+
+func ptrStr(s string) *string {
+	return &s
+}
+
+var _ = Describe("Relationship & Schema-Backed Queries", func() {
+	var (
+		db           *gorm.DB
+		customerRepo *CustomerRepository
+		employeeRepo *EmployeeRepository
+
+		alice *Customer
+		bob   *Customer
+		carol *Customer
+		dave  *Customer
+	)
+
+	BeforeEach(func() {
+		GetContainer().Reset()
+
+		var err error
+		db, err = gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
+			Logger: sloggorm.New(
+				sloggorm.WithHandler(GetLogger().Handler()),
+			),
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(db.AutoMigrate(
+			&Country{},
+			&Company{},
+			&Customer{},
+			&PrimaryAddress{},
+			&Address{},
+			&Order{},
+			&OrderItem{},
+			&Tag{},
+			&Note{},
+			&Employee{},
+		)).NotTo(HaveOccurred())
+
+		customerRepo = &CustomerRepository{}
+		employeeRepo = &EmployeeRepository{}
+		AddBeamFor(db)
+		AddBeamFor(customerRepo)
+		AddBeamFor(employeeRepo)
+		GetContainer().EnableScanning()
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+		// Seed reference data
+		fr := Country{Code: "FR", Name: "France"}
+		de := Country{Code: "DE", Name: "Germany"}
+		Expect(db.Create(&fr).Error).NotTo(HaveOccurred())
+		Expect(db.Create(&de).Error).NotTo(HaveOccurred())
+
+		acme := Company{Name: "Acme", CountryID: &fr.ID}
+		globex := Company{Name: "Globex", CountryID: &de.ID}
+		Expect(db.Create(&acme).Error).NotTo(HaveOccurred())
+		Expect(db.Create(&globex).Error).NotTo(HaveOccurred())
+
+		tagVIP := Tag{Name: "vip"}
+		tagBeta := Tag{Name: "beta"}
+		tagLegacy := Tag{Name: "legacy"}
+		Expect(db.Create(&tagVIP).Error).NotTo(HaveOccurred())
+		Expect(db.Create(&tagBeta).Error).NotTo(HaveOccurred())
+		Expect(db.Create(&tagLegacy).Error).NotTo(HaveOccurred())
+
+		// Alice:
+		// - Company: Acme (FR)
+		// - PrimaryAddress: Paris 75001 (Label: "home")
+		// - Addresses: [{Paris, 75001, FR}, {Lyon, 69001, FR}, {Paris, 75001, FR}] (duplicate match test!)
+		// - Orders: [{PAID, [SKU-A, SKU-B]}, {OPEN, []}]
+		// - Tags: [vip, beta]
+		alice = &Customer{
+			Name:      "Alice",
+			Code:      "C-ALICE",
+			Nickname:  ptrStr("ali"),
+			Transient: "ignored",
+			Billing:   BillingInfo{ZipCode: "B-100", City: "Paris"},
+			CompanyID: &acme.ID,
+			Address:   PrimaryAddress{City: "Paris", ZipCode: "75001", Country: "FR", Label: ptrStr("home")},
+			Addresses: []Address{
+				{City: "Paris", ZipCode: "75001", Country: "FR"},
+				{City: "Lyon", ZipCode: "69001", Country: "FR"},
+				{City: "Paris", ZipCode: "75001", Country: "FR"},
+			},
+			Orders: []Order{
+				{Status: "PAID", Items: []OrderItem{{Sku: "SKU-A", Qty: 2}, {Sku: "SKU-B", Qty: 1}}},
+				{Status: "OPEN"},
+			},
+			Tags: []Tag{tagVIP, tagBeta},
+			Notes: []Note{
+				{Body: "priority"},
+			},
+		}
+		Expect(db.Create(alice).Error).NotTo(HaveOccurred())
+
+		// Bob:
+		// - Company: Globex (DE)
+		// - PrimaryAddress: Berlin 10115 (Label: nil)
+		// - Addresses: [{Paris, 75002, FR}, {Lyon, 75001, FR}] -> has Paris AND has 75001, but on DIFFERENT rows!
+		// - Orders: [{PAID, [SKU-B]}, {CANCELED, [SKU-A]}] -> PAID and SKU-A on DIFFERENT orders!
+		// - Tags: [beta, legacy]
+		bob = &Customer{
+			Name:      "Bob",
+			Code:      "C-BOB",
+			Billing:   BillingInfo{ZipCode: "B-200", City: "Berlin"},
+			CompanyID: &globex.ID,
+			Address:   PrimaryAddress{City: "Berlin", ZipCode: "10115", Country: "DE"},
+			Addresses: []Address{
+				{City: "Paris", ZipCode: "75002", Country: "FR"},
+				{City: "Lyon", ZipCode: "75001", Country: "FR"},
+			},
+			Orders: []Order{
+				{Status: "PAID", Items: []OrderItem{{Sku: "SKU-B", Qty: 1}}},
+				{Status: "CANCELED", Items: []OrderItem{{Sku: "SKU-A", Qty: 3}}},
+			},
+			Tags: []Tag{tagBeta, tagLegacy},
+		}
+		Expect(db.Create(bob).Error).NotTo(HaveOccurred())
+
+		// Carol:
+		// - Company: Acme (FR)
+		// - PrimaryAddress: Paris 75008
+		// - Addresses: [{Munich, 80331, DE}]
+		// - Orders: none
+		// - Tags: none
+		carol = &Customer{
+			Name:      "Carol",
+			Code:      "C-CAROL",
+			Billing:   BillingInfo{ZipCode: "B-300", City: "Munich"},
+			CompanyID: &acme.ID,
+			Address:   PrimaryAddress{City: "Paris", ZipCode: "75008", Country: "FR", Label: ptrStr("work")},
+			Addresses: []Address{
+				{City: "Munich", ZipCode: "80331", Country: "DE"},
+			},
+		}
+		Expect(db.Create(carol).Error).NotTo(HaveOccurred())
+
+		// Dave:
+		// - No Company, no PrimaryAddress, no Addresses, no Orders, no Tags
+		dave = &Customer{
+			Name:    "Dave",
+			Code:    "C-DAVE",
+			Billing: BillingInfo{ZipCode: "B-400", City: "Nice"},
+		}
+		Expect(db.Create(dave).Error).NotTo(HaveOccurred())
+	})
+
+	Context("1-to-1 HasOne relationships", func() {
+		It("filters on HasOne fields with all operators", func() {
+			Expect(customerRepo.findAnyByAddressZipCode("75001")).To(HaveLen(1))
+			Expect(customerRepo.findByAddressZipCode("75001").Name).To(Equal("Alice"))
+
+			opt := customerRepo.findOneByAddressZipCode("10115")
+			c, ok := opt.Get()
+			Expect(ok).To(BeTrue())
+			Expect(c.Name).To(Equal("Bob"))
+
+			Expect(customerRepo.findAnyByAddressZipCodeIn([]string{"75001", "10115"})).To(HaveLen(2))
+			Expect(customerRepo.findAnyByAddressZipCodeNotIn([]string{"75001", "10115"})).To(HaveLen(1))
+			Expect(customerRepo.findAnyByAddressZipCodeLike("750%")).To(HaveLen(2))
+			Expect(customerRepo.findAnyByAddressZipCodeNotLike("750%")).To(HaveLen(1))
+			Expect(customerRepo.findAnyByAddressZipCodeNot("75001")).To(HaveLen(2))
+
+			// Nullability on a related column
+			Expect(customerRepo.findAnyByAddressLabelIsNull()).To(HaveLen(1))
+			Expect(customerRepo.findAnyByAddressLabelIsNull()[0].Name).To(Equal("Bob"))
+			Expect(customerRepo.findAnyByAddressLabelIsNotNull()).To(HaveLen(2))
+
+			// Nullability on the relationship itself (NOT EXISTS / EXISTS)
+			noAddr := customerRepo.findAnyByAddressIsNull()
+			Expect(noAddr).To(HaveLen(1))
+			Expect(noAddr[0].Name).To(Equal("Dave"))
+
+			hasAddr := customerRepo.findAnyByAddressIsNotNull()
+			Expect(hasAddr).To(HaveLen(3))
+		})
+
+		It("does not preload by default and supports explicit WithPreload", func() {
+			withoutPreload := customerRepo.findAnyByAddressZipCode("75001")
+			Expect(withoutPreload).To(HaveLen(1))
+			Expect(withoutPreload[0].Address.ID).To(BeZero())
+
+			withPreload := customerRepo.findAnyByAddressZipCode("75001", WithPreload("Address"))
+			Expect(withPreload).To(HaveLen(1))
+			Expect(withPreload[0].Address.ZipCode).To(Equal("75001"))
+		})
+	})
+
+	Context("1-to-1 BelongsTo relationships", func() {
+		It("filters on BelongsTo fields and disambiguates CompanyID vs Company", func() {
+			acmeCustomers := customerRepo.findAnyByCompanyName("Acme")
+			Expect(acmeCustomers).To(HaveLen(2))
+
+			noCompany := customerRepo.findAnyByCompanyIsNull()
+			Expect(noCompany).To(HaveLen(1))
+			Expect(noCompany[0].Name).To(Equal("Dave"))
+
+			byCompanyID := customerRepo.findAnyByCompanyID(*alice.CompanyID)
+			Expect(byCompanyID).To(HaveLen(2))
+		})
+	})
+
+	Context("1-to-many HasMany relationships and Spring JPA And/Or semantics", func() {
+		It("never duplicates parent rows even when multiple child rows match", func() {
+			// Alice has two {Paris, 75001} rows AND one {Lyon, 69001} row
+			res := customerRepo.findAnyByAddressesZipCode("75001")
+			Expect(res).To(HaveLen(2)) // Alice and Bob, each once
+
+			inRes := customerRepo.findAnyByAddressesZipCodeIn([]string{"75001", "69001", "75002"})
+			Expect(inRes).To(HaveLen(2)) // Still Alice and Bob once each!
+
+			// Pagination works cleanly without duplicate parent rows (with stable unique ordering)
+			page1 := customerRepo.findAnyByAddressesZipCodeIn([]string{"75001", "69001", "75002"}, OrderByAsc("id"), Paginate(1, 1))
+			Expect(page1).To(HaveLen(1))
+			page2 := customerRepo.findAnyByAddressesZipCodeIn([]string{"75001", "69001", "75002"}, OrderByAsc("id"), Paginate(2, 1))
+			Expect(page2).To(HaveLen(1))
+			Expect(page1[0].ID).NotTo(Equal(page2[0].ID))
+		})
+
+		It("matches the same child record on And and same-or-other child record on Or", func() {
+			// And: Alice has {Paris, 75001} on ONE row; Bob has {Paris, 75002} and {Lyon, 75001} on DIFFERENT rows.
+			sameRow := customerRepo.findAnyByAddressesCityAndAddressesZipCode("Paris", "75001")
+			Expect(sameRow).To(HaveLen(1))
+			Expect(sameRow[0].Name).To(Equal("Alice"))
+
+			// Or: matches both Alice and Bob without duplicating either.
+			anyRow := customerRepo.findAnyByAddressesCityOrAddressesZipCode("Paris", "75001")
+			Expect(anyRow).To(HaveLen(2))
+
+			// DNF precedence: (City='Paris' AND Zip='75001') OR (Country='DE') -> Alice + Carol (NOT Bob!)
+			dnf := customerRepo.findAnyByAddressesCityAndAddressesZipCodeOrAddressesCountry("Paris", "75001", "DE")
+			Expect(dnf).To(HaveLen(2))
+			names := []string{dnf[0].Name, dnf[1].Name}
+			Expect(names).To(ConsistOf("Alice", "Carol"))
+
+			// Parent OR HasMany: Dave has 0 addresses and MUST still be returned!
+			parentOrRel := customerRepo.findAnyByNameOrAddressesZipCode("Dave", "80331")
+			Expect(parentOrRel).To(HaveLen(2))
+			Expect([]string{parentOrRel[0].Name, parentOrRel[1].Name}).To(ConsistOf("Dave", "Carol"))
+
+			// Relation nullability
+			Expect(customerRepo.findAnyByAddressesIsNull()).To(HaveLen(1))
+			Expect(customerRepo.findAnyByAddressesIsNull()[0].Name).To(Equal("Dave"))
+			Expect(customerRepo.findAnyByAddressesIsNotNull()).To(HaveLen(3))
+		})
+	})
+
+	Context("Multi-level nested & sibling HasMany relationships", func() {
+		It("matches nested conditions on the same intermediate parent record", func() {
+			// Alice has a PAID order containing SKU-A.
+			// Bob has a PAID order (SKU-B) and a CANCELED order (SKU-A) -> must NOT match!
+			res := customerRepo.findAnyByOrdersStatusAndOrdersItemsSku("PAID", "SKU-A")
+			Expect(res).To(HaveLen(1))
+			Expect(res[0].Name).To(Equal("Alice"))
+
+			// Alice has an OPEN order with no items.
+			openEmpty := customerRepo.findAnyByOrdersStatusAndOrdersItemsIsNull("OPEN")
+			Expect(openEmpty).To(HaveLen(1))
+			Expect(openEmpty[0].Name).To(Equal("Alice"))
+
+			// Sibling HasMany relations in one AND (no Cartesian duplication).
+			both := customerRepo.findAnyByAddressesZipCodeAndOrdersStatus("75001", "PAID")
+			Expect(both).To(HaveLen(2))
+		})
+	})
+
+	Context("Many2Many & Polymorphic relationships", func() {
+		It("filters via join table without duplicating parent rows", func() {
+			vip := customerRepo.findAnyByTagsName("vip")
+			Expect(vip).To(HaveLen(1))
+			Expect(vip[0].Name).To(Equal("Alice"))
+
+			// Alice has both vip and beta -> must appear once.
+			multi := customerRepo.findAnyByTagsNameIn([]string{"vip", "beta"})
+			Expect(multi).To(HaveLen(2))
+
+			noTags := customerRepo.findAnyByTagsIsNull()
+			Expect(noTags).To(HaveLen(2))
+			Expect([]string{noTags[0].Name, noTags[1].Name}).To(ConsistOf("Carol", "Dave"))
+		})
+
+		It("filters on polymorphic associations using the discriminator column", func() {
+			// Insert a note with the same OwnerID as Alice but a different OwnerType to verify discriminator filtering
+			Expect(db.Create(&Note{OwnerID: alice.ID, OwnerType: "other_models", Body: "other-only"}).Error).NotTo(HaveOccurred())
+
+			matched := customerRepo.findAnyByNotesBody("priority")
+			Expect(matched).To(HaveLen(1))
+			Expect(matched[0].Name).To(Equal("Alice"))
+
+			Expect(customerRepo.findAnyByNotesBody("other-only")).To(BeEmpty())
+		})
+	})
+
+	Context("Self-referencing relationships", func() {
+		It("aliases inner tables cleanly across single and multi-hop self-joins", func() {
+			ceo := Employee{Name: "CEO"}
+			Expect(db.Create(&ceo).Error).NotTo(HaveOccurred())
+
+			vp := Employee{Name: "VP", ManagerID: &ceo.ID}
+			Expect(db.Create(&vp).Error).NotTo(HaveOccurred())
+
+			eng := Employee{Name: "Engineer", ManagerID: &vp.ID}
+			Expect(db.Create(&eng).Error).NotTo(HaveOccurred())
+
+			Expect(employeeRepo.findAnyByManagerName("CEO")).To(HaveLen(1))
+			Expect(employeeRepo.findAnyByManagerName("CEO")[0].Name).To(Equal("VP"))
+
+			grandReports := employeeRepo.findAnyByManagerManagerName("CEO")
+			Expect(grandReports).To(HaveLen(1))
+			Expect(grandReports[0].Name).To(Equal("Engineer"))
+
+			managers := employeeRepo.findAnyBySubordinatesName("Engineer")
+			Expect(managers).To(HaveLen(1))
+			Expect(managers[0].Name).To(Equal("VP"))
+		})
+	})
+
+	Context("OrderBy on relationships", func() {
+		It("orders by 1-to-1 and chained 1-to-1 relation fields", func() {
+			// Bob (10115), Alice (75001), Carol (75008), Dave (NULL)
+			desc := customerRepo.findAllByNameLikeOrderByAddressZipCodeDesc("%")
+			Expect(desc).To(HaveLen(4))
+			Expect(desc[0].Name).To(Equal("Carol"))
+			Expect(desc[1].Name).To(Equal("Alice"))
+			Expect(desc[2].Name).To(Equal("Bob"))
+
+			// Single-row First(&t) with 1-to-1 OrderBy
+			first := customerRepo.findFirstByNameLikeOrderByAddressZipCodeDesc("%")
+			Expect(first).NotTo(BeNil())
+			Expect(first.Name).To(Equal("Carol"))
+
+			// Deduplicated LEFT JOIN when ordering by multiple fields on the same 1-to-1 relation
+			multi := customerRepo.findAllByNameLikeOrderByAddressCityAscAddressZipCodeDesc("%")
+			Expect(multi).To(HaveLen(4))
+
+			// Chained 1-to-1: Customer -> Company -> Country.Code
+			byCountry := customerRepo.findAllByNameLikeOrderByCompanyCountryCodeAsc("%")
+			Expect(byCountry).To(HaveLen(4))
+			// Non-null companies: Globex (DE) comes before Acme (FR)
+			var withCompany []string
+			for _, c := range byCountry {
+				if c.CompanyID != nil {
+					withCompany = append(withCompany, c.Name)
+				}
+			}
+			Expect(withCompany[0]).To(Equal("Bob"))
+
+			// Asc ordering on Address.ZipCode
+			asc := customerRepo.findAllByNameLikeOrderByAddressZipCodeAsc("%")
+			Expect(asc).To(HaveLen(4))
+		})
+
+		It("preserves parent cardinality when HasOne has duplicate foreign keys and survives custom FROM", func() {
+			// Insert a second PrimaryAddress for Alice (no DB unique constraint on customer_id)
+			Expect(db.Create(&PrimaryAddress{CustomerID: alice.ID, City: "Paris", ZipCode: "99999", Country: "FR"}).Error).NotTo(HaveOccurred())
+
+			// Correlated scalar subquery picks 1 row per parent -> still 4 distinct customers, no duplication!
+			desc := customerRepo.findAllByNameLikeOrderByAddressZipCodeDesc("%")
+			Expect(desc).To(HaveLen(4))
+
+			page1 := customerRepo.findAllByNameLikeOrderByAddressZipCodeDesc("%", OrderByAsc("id"), Paginate(1, 2))
+			page2 := customerRepo.findAllByNameLikeOrderByAddressZipCodeDesc("%", OrderByAsc("id"), Paginate(2, 2))
+			Expect(page1).To(HaveLen(2))
+			Expect(page2).To(HaveLen(2))
+			Expect([]uint{page1[0].ID, page1[1].ID, page2[0].ID, page2[1].ID}).To(ConsistOf(alice.ID, bob.ID, carol.ID, dave.ID))
+
+			// Custom FROM clause in variadic modifier must not break 1-to-1 OrderBy!
+			customFrom := func(tx *gorm.DB) *gorm.DB {
+				return tx.Clauses(clause.From{Tables: []clause.Table{{Name: "customers"}}})
+			}
+			withCustomFrom := customerRepo.findAllByNameLikeOrderByAddressZipCodeDesc("%", customFrom)
+			Expect(withCustomFrom).To(HaveLen(4))
+			Expect(withCustomFrom[0].Name).To(Equal("Carol"))
+		})
+
+		It("preserves chained ordering precedence for *gorm.DB return callers", func() {
+			// Chained Order("name DESC") takes precedence over deferred OrderByNameAsc
+			var chained []Customer
+			Expect(customerRepo.queryAllByNameLikeOrderByNameAsc("%").Order("name DESC").Limit(1).Find(&chained).Error).NotTo(HaveOccurred())
+			Expect(chained).To(HaveLen(1))
+			Expect(chained[0].Name).To(Equal("Dave"))
+
+			// Without chained order, OrderByNameAsc sorts ascending
+			var unchained []Customer
+			Expect(customerRepo.queryAllByNameLikeOrderByNameAsc("%").Limit(1).Find(&unchained).Error).NotTo(HaveOccurred())
+			Expect(unchained).To(HaveLen(1))
+			Expect(unchained[0].Name).To(Equal("Alice"))
+
+			// Later GORM Scopes adding ordinary Order merge AFTER generated OrderBy terms
+			var mergedDirect []Customer
+			Expect(customerRepo.queryAllByNameLikeOrderByNameAsc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB { return d.Order("id DESC") }).
+				Find(&mergedDirect).Error).NotTo(HaveOccurred())
+			Expect(mergedDirect).To(HaveLen(4))
+			Expect(mergedDirect[0].Name).To(Equal("Alice"))
+
+			var mergedRel []Customer
+			Expect(customerRepo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB { return d.Order("name ASC") }).
+				Find(&mergedRel).Error).NotTo(HaveOccurred())
+			Expect(mergedRel).To(HaveLen(4))
+			Expect(mergedRel[0].Name).To(Equal("Carol"))
+		})
+
+		It("honors Reorder: true in variadic order modifiers while keeping additive orders", func() {
+			reorderByNameAsc := func(d *gorm.DB) *gorm.DB {
+				return d.Order(clause.OrderByColumn{
+					Column:  clause.Column{Name: "name"},
+					Reorder: true,
+				})
+			}
+
+			reordered := customerRepo.findAllByNameLikeOrderByAddressZipCodeDesc("%", reorderByNameAsc)
+			Expect(reordered).To(HaveLen(4))
+			Expect(reordered[0].Name).To(Equal("Alice"))
+
+			reorderedFirst := customerRepo.findFirstByNameLikeOrderByAddressZipCodeDesc("%", reorderByNameAsc)
+			Expect(reorderedFirst).NotTo(BeNil())
+			Expect(reorderedFirst.Name).To(Equal("Alice"))
+
+			// Additive variadic order preserves generated AddressZipCodeDesc first.
+			additive := customerRepo.findAllByNameLikeOrderByAddressZipCodeDesc("%", OrderByAsc("name"))
+			Expect(additive).To(HaveLen(4))
+			Expect(additive[0].Name).To(Equal("Carol"))
+		})
+
+		It("supports quoted FROM aliases in direct WHERE, relation EXISTS, and OrderBy", func() {
+			quotedAs := customerRepo.findAnyByAddressZipCode("75001", WithTable(`customers AS "u"`))
+			Expect(quotedAs).To(HaveLen(1))
+			Expect(quotedAs[0].Name).To(Equal("Alice"))
+
+			quotedSpace := customerRepo.findAnyByAddressZipCode("75001", WithTable(`"customers" "u"`))
+			Expect(quotedSpace).To(HaveLen(1))
+			Expect(quotedSpace[0].Name).To(Equal("Alice"))
+
+			directOrderQuoted := customerRepo.findAllByNameLikeOrderByNameAsc("%", WithTable(`customers AS "u"`))
+			Expect(directOrderQuoted).To(HaveLen(4))
+			Expect(directOrderQuoted[0].Name).To(Equal("Alice"))
+
+			fromClauseAlias := func(d *gorm.DB) *gorm.DB {
+				return d.Clauses(clause.From{Tables: []clause.Table{{Name: "customers", Alias: "u"}}})
+			}
+			relOrderFromAlias := customerRepo.findAllByNameLikeOrderByAddressZipCodeDesc("%", fromClauseAlias)
+			Expect(relOrderFromAlias).To(HaveLen(4))
+			Expect(relOrderFromAlias[0].Name).To(Equal("Carol"))
+
+			// Quoted alias containing spaces
+			spacedFilter := customerRepo.findAnyByAddressZipCode("75001", WithTable(`customers AS "customer rows"`))
+			Expect(spacedFilter).To(HaveLen(1))
+			Expect(spacedFilter[0].Name).To(Equal("Alice"))
+
+			spacedOrder := customerRepo.findAllByNameLikeOrderByNameAsc("%", WithTable(`customers AS "customer rows"`))
+			Expect(spacedOrder).To(HaveLen(4))
+			Expect(spacedOrder[0].Name).To(Equal("Alice"))
+
+			// Later .Scopes(...) calling Table("customers AS u") or Unscoped() must apply to final relation OrderBy SQL
+			var laterTable []Customer
+			Expect(customerRepo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB { return d.Table("customers AS u") }).
+				Find(&laterTable).Error).NotTo(HaveOccurred())
+			Expect(laterTable).To(HaveLen(4))
+			Expect(laterTable[0].Name).To(Equal("Carol"))
+
+			// Soft-delete Carol's PrimaryAddress and verify a later Unscoped() scope restores Carol to first place
+			Expect(db.Where("customer_id = ?", carol.ID).Delete(&PrimaryAddress{}).Error).NotTo(HaveOccurred())
+			var laterUnscoped []Customer
+			Expect(customerRepo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB { return d.Unscoped() }).
+				Find(&laterUnscoped).Error).NotTo(HaveOccurred())
+			Expect(laterUnscoped).To(HaveLen(4))
+			Expect(laterUnscoped[0].Name).To(Equal("Carol"))
+		})
+
+		It("supports custom soft-delete QueryClausesInterface plugins (e.g. flag-based soft_delete)", func() {
+			GetContainer().Reset()
+
+			flagDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(flagDB.AutoMigrate(&FlagOwner{}, &FlagAnimal{}, &FlagProfile{})).NotTo(HaveOccurred())
+
+			repo := &FlagOwnerRepository{}
+			AddBeamFor(flagDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			Expect(flagDB.Create(&FlagOwner{
+				Name:        "OnlyDeleted",
+				FlagProfile: FlagProfile{Label: "Z-Deleted", IsDel: 1},
+				FlagAnimals: []FlagAnimal{{Name: "Ghost", IsDel: 1}},
+			}).Error).NotTo(HaveOccurred())
+			Expect(flagDB.Create(&FlagOwner{
+				Name:        "Active",
+				FlagProfile: FlagProfile{Label: "A-Active", IsDel: 0},
+				FlagAnimals: []FlagAnimal{{Name: "Rex", IsDel: 0}},
+			}).Error).NotTo(HaveOccurred())
+			Expect(flagDB.Create(&FlagOwner{
+				Name:        "ActiveB",
+				FlagProfile: FlagProfile{Label: "A-Active", IsDel: 0},
+				FlagAnimals: []FlagAnimal{{Name: "Spot", IsDel: 0}},
+			}).Error).NotTo(HaveOccurred())
+
+			// Scoped query excludes owner whose only animal is flag-deleted.
+			scoped := repo.findAnyByFlagAnimalsIsNotNull()
+			Expect(scoped).To(HaveLen(2))
+
+			// Unscoped query includes all owners.
+			unscoped := repo.findAnyByFlagAnimalsIsNotNull(WithUnscoped())
+			Expect(unscoped).To(HaveLen(3))
+
+			// Relation OrderBy with parameterized soft-delete clause (is_del = 0) stays intact when a later scope adds Order.
+			ordered := repo.findAllByNameLikeOrderByFlagProfileLabelAsc("%", OrderByAsc("id"))
+			Expect(ordered).To(HaveLen(3))
+
+			var laterAdditive []FlagOwner
+			Expect(repo.queryAllByNameLikeOrderByFlagProfileLabelAsc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB { return d.Order("name DESC") }).
+				Find(&laterAdditive).Error).NotTo(HaveOccurred())
+			Expect(laterAdditive).To(HaveLen(3))
+			// NULL (OnlyDeleted) sorts first in SQLite ASC, then A-Active ties broken by name DESC -> ActiveB before Active!
+			Expect(laterAdditive[0].Name).To(Equal("OnlyDeleted"))
+			Expect(laterAdditive[1].Name).To(Equal("ActiveB"))
+			Expect(laterAdditive[2].Name).To(Equal("Active"))
+
+			// Later scope with explicit Reorder: true replaces generated relation order.
+			var laterReorder []FlagOwner
+			Expect(repo.queryAllByNameLikeOrderByFlagProfileLabelAsc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Order(clause.OrderByColumn{Column: clause.Column{Name: "name"}, Reorder: true})
+				}).
+				Find(&laterReorder).Error).NotTo(HaveOccurred())
+			Expect(laterReorder).To(HaveLen(3))
+			Expect(laterReorder[0].Name).To(Equal("Active"))
+			Expect(laterReorder[1].Name).To(Equal("ActiveB"))
+			Expect(laterReorder[2].Name).To(Equal("OnlyDeleted"))
+
+			var withExisting []FlagOwner
+			Expect(repo.queryAllByNameLikeOrderByFlagProfileLabelAsc("%").Order("name ASC").Find(&withExisting).Error).NotTo(HaveOccurred())
+			Expect(withExisting).To(HaveLen(3))
+			Expect(withExisting[0].Name).To(Equal("Active"))
+
+			first := repo.findFirstByNameLikeOrderByFlagProfileLabelAsc("%")
+			Expect(first).NotTo(BeNil())
+		})
+
+		It("preserves driver.Valuer conversion errors on Is and Not predicates", func() {
+			GetContainer().Reset()
+
+			valDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(valDB.AutoMigrate(&ValuerEntity{})).NotTo(HaveOccurred())
+
+			repo := &ValuerEntityRepository{}
+			AddBeamFor(valDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			validCode := ValidatedCode("OK")
+			Expect(valDB.Create(&ValuerEntity{Code: &validCode}).Error).NotTo(HaveOccurred())
+			Expect(valDB.Create(&ValuerEntity{Code: nil}).Error).NotTo(HaveOccurred())
+
+			rows, queryErr := repo.findAnyByCode("OK")
+			Expect(queryErr).NotTo(HaveOccurred())
+			Expect(rows).To(HaveLen(1))
+
+			// Invalid driver.Valuer must report an error rather than silently rewriting to IS NULL / IS NOT NULL.
+			_, eqErr := repo.findAnyByCode("INVALID")
+			Expect(eqErr).To(HaveOccurred())
+
+			_, neqErr := repo.findAnyByCodeNot("INVALID")
+			Expect(neqErr).To(HaveOccurred())
+		})
+
+		It("keeps qualified names for anonymous embedded structs with embeddedPrefix while preserving gorm.Model shorthand", func() {
+			GetContainer().Reset()
+
+			prefDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(prefDB.AutoMigrate(&PrefixedEmbedPerson{})).NotTo(HaveOccurred())
+
+			repo := &PrefixedEmbedPersonRepository{}
+			AddBeamFor(prefDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			p := &PrefixedEmbedPerson{
+				HomeAddr: HomeAddr{ZipCode: "75001"},
+				WorkAddr: WorkAddr{ZipCode: "69001"},
+			}
+			Expect(prefDB.Create(p).Error).NotTo(HaveOccurred())
+
+			Expect(repo.findByID(p.ID)).NotTo(BeNil())
+			Expect(repo.findByHomeAddrZipCode("75001")).NotTo(BeNil())
+			Expect(repo.findByWorkAddrZipCode("69001")).NotTo(BeNil())
+			Expect(repo.findByHomeAddrZipCode("69001")).To(BeNil())
+		})
+
+		It("rejects OrderBy on to-many relationships at PostConstruct", func() {
+			Expect(customerRepo.findBadByNameOrderByAddressesZipCode).To(BeNil())
+			Expect(customerRepo.findBadByNameOrderByTagsName).To(BeNil())
+		})
+	})
+
+	Context("Soft deletes on related models", func() {
+		It("excludes soft-deleted child records unless WithUnscoped or .Unscoped() is used", func() {
+			// Soft-delete Carol's only address (80331)
+			Expect(db.Where("zip_code = ?", "80331").Delete(&Address{}).Error).NotTo(HaveOccurred())
+
+			Expect(customerRepo.findAnyByAddressesZipCode("80331")).To(BeEmpty())
+
+			// Passing WithUnscoped() via variadic OrmQueryFunc
+			unscopedRes := customerRepo.findAnyByAddressesZipCode("80331", WithUnscoped())
+			Expect(unscopedRes).To(HaveLen(1))
+			Expect(unscopedRes[0].Name).To(Equal("Carol"))
+
+			// Chaining .Unscoped() on returned *gorm.DB
+			var chained []Customer
+			Expect(customerRepo.queryAnyByAddressesZipCode("80331").Unscoped().Find(&chained).Error).NotTo(HaveOccurred())
+			Expect(chained).To(HaveLen(1))
+			Expect(chained[0].Name).To(Equal("Carol"))
+		})
+	})
+
+	Context("GORM schema.Parse flat-model improvements", func() {
+		It("supports gorm.Model embedded fields, custom column tags, embeddedPrefix, pointer fields, and ignores gorm:'-'", func() {
+			// Embedded gorm.Model fields (ID, CreatedAt)
+			found := customerRepo.findByID(alice.ID)
+			Expect(found).NotTo(BeNil())
+			Expect(found.Name).To(Equal("Alice"))
+
+			recent := customerRepo.findByCreatedAtAfter(time.Now().Add(-time.Hour))
+			Expect(recent).To(HaveLen(4))
+
+			// Custom gorm:"column:custom_code" tag
+			byCode := customerRepo.findByCode("C-BOB")
+			Expect(byCode).NotTo(BeNil())
+			Expect(byCode.Name).To(Equal("Bob"))
+
+			// Embedded struct with embeddedPrefix (flat column billing_zip_code)
+			byBilling := customerRepo.findAnyByBillingZipCode("B-100")
+			Expect(byBilling).To(HaveLen(1))
+			Expect(byBilling[0].Name).To(Equal("Alice"))
+
+			// Nullable pointer field accepts both value and pointer signatures
+			Expect(customerRepo.findAnyByNickname("ali")).To(HaveLen(1))
+			Expect(customerRepo.findByNickname(ptrStr("ali")).Name).To(Equal("Alice"))
+
+			// Ignored gorm:"-" fields and invalid signatures rejected at PostConstruct
+			Expect(customerRepo.findBadByTransient).To(BeNil())
+			Expect(customerRepo.findBadByNameOrderBy).To(BeNil())
+			Expect(customerRepo.findBadNoReturnByName).To(BeNil())
+			Expect(customerRepo.findBy).To(BeNil())
+			Expect(customerRepo.findByNameAnd).To(BeNil())
+			Expect(customerRepo.findBadByNameIsAndFoo).To(BeNil())
+			Expect(customerRepo.findBadByAddressIsNullFoo).To(BeNil())
+			Expect(customerRepo.findBadByAddressIsNullAndFoo).To(BeNil())
+		})
+
+		It("handles embedded pointer structs, direct-field shadowing, and invalid entity schema errors", func() {
+			GetContainer().Reset()
+
+			localDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(localDB.AutoMigrate(&ShadowedEntity{})).NotTo(HaveOccurred())
+
+			shadowRepo := &ShadowedEntityRepository{}
+			AddBeamFor(localDB)
+			AddBeamFor(shadowRepo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			Expect(localDB.Create(&ShadowedEntity{
+				Billing:        BillingInfo{ZipCode: "EMB-1"},
+				BillingZipCode: "DIR-1",
+				Shipping:       &BillingInfo{ZipCode: "SHIP-1"},
+			}).Error).NotTo(HaveOccurred())
+
+			// Direct field takes precedence over deeper embedded field with same match name.
+			Expect(shadowRepo.findByBillingZipCode("DIR-1")).NotTo(BeNil())
+			Expect(shadowRepo.findByBillingZipCode("EMB-1")).To(BeNil())
+
+			// Embedded pointer struct field resolves properly.
+			Expect(shadowRepo.findByShippingZipCode("SHIP-1")).NotTo(BeNil())
+
+			// Repository with nil transactionManager and non-struct entity exercises default namer fallback & schema error path.
+			invalidRepo := &InvalidEntityRepository{}
+			Expect(invalidRepo.PostConstruct(invalidRepo)).NotTo(HaveOccurred())
+			Expect(invalidRepo.findByID).To(BeNil())
+		})
+
+		It("honors custom NamingStrategy table prefixes", func() {
+			GetContainer().Reset()
+
+			prefixedDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
+				NamingStrategy: schema.NamingStrategy{TablePrefix: "app_"},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(prefixedDB.AutoMigrate(&PrefixedItem{})).NotTo(HaveOccurred())
+
+			repo := &PrefixedItemRepository{}
+			AddBeamFor(prefixedDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			_, saveErr := repo.Save(&PrefixedItem{Name: "widget"})
+			Expect(saveErr).NotTo(HaveOccurred())
+
+			item := repo.findByName("widget")
+			Expect(item).NotTo(BeNil())
+			Expect(item.Name).To(Equal("widget"))
+		})
+
+		It("generates standard SQL for IS NOT NULL, NOT IN, and EXISTS", func() {
+			var rows []Customer
+			stmtExists := customerRepo.queryAnyByAddressesZipCode("75001").Session(&gorm.Session{DryRun: true}).Find(&rows).Statement
+			Expect(stmtExists.SQL.String()).To(ContainSubstring("EXISTS (SELECT 1 FROM"))
+
+			stmtIsNotNull := customerRepo.queryAnyByAddressLabelIsNotNull().Session(&gorm.Session{DryRun: true}).Find(&rows).Statement
+			Expect(stmtIsNotNull.SQL.String()).To(ContainSubstring("IS NOT NULL"))
+
+			stmtNotIn := customerRepo.queryAnyByAddressZipCodeNotIn([]string{"75001", "10115"}).Session(&gorm.Session{DryRun: true}).Find(&rows).Statement
+			Expect(stmtNotIn.SQL.String()).To(ContainSubstring("NOT IN"))
+		})
+
+		It("keeps NULL values eligible when NotIn exclusion list is empty", func() {
+			// Bob's address has Label == nil; Alice has "home"; Carol has "work"; Dave has NO address.
+			// Empty NotIn inside EXISTS keeps Alice, Bob, Carol and still excludes Dave.
+			res := customerRepo.findAnyByAddressLabelNotIn([]string{})
+			Expect(res).To(HaveLen(3))
+			Expect([]string{res[0].Name, res[1].Name, res[2].Name}).To(ConsistOf("Alice", "Bob", "Carol"))
+
+			// Empty NotIn on flat nullable column keeps all 4 customers (including NULL nicknames).
+			all := customerRepo.findAnyByNicknameNotIn([]string{})
+			Expect(all).To(HaveLen(4))
+		})
+
+		It("prevents generated subquery aliases from colliding with parent table aliases (case-insensitively)", func() {
+			// Parent aliased to _rel_1 / _REL_1: EXISTS must skip _rel_1 and use _rel_2 so only Alice matches.
+			matched := customerRepo.findAnyByAddressZipCode("75001", WithTable("customers AS _rel_1"))
+			Expect(matched).To(HaveLen(1))
+			Expect(matched[0].Name).To(Equal("Alice"))
+
+			matchedUpper := customerRepo.findAnyByAddressZipCode("75001", WithTable("customers AS _REL_1"))
+			Expect(matchedUpper).To(HaveLen(1))
+			Expect(matchedUpper[0].Name).To(Equal("Alice"))
+
+			// Parent aliased to _ord_1 / _ORD_1: OrderBy subquery must skip _ord_1 and sort accurately.
+			ordered := customerRepo.findAllByNameLikeOrderByAddressZipCodeDesc("%", WithTable("customers AS _ord_1"))
+			Expect(ordered).To(HaveLen(4))
+			Expect(ordered[0].Name).To(Equal("Carol"))
+
+			orderedUpper := customerRepo.findAllByNameLikeOrderByAddressZipCodeDesc("%", WithTable("customers AS _ORD_1"))
+			Expect(orderedUpper).To(HaveLen(4))
+			Expect(orderedUpper[0].Name).To(Equal("Carol"))
+		})
+
+		It("respects executing DB SetupJoinTable soft-delete metadata", func() {
+			GetContainer().Reset()
+
+			jtDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(jtDB.SetupJoinTable(&Customer{}, "Tags", &CustomerTag{})).NotTo(HaveOccurred())
+			Expect(jtDB.AutoMigrate(&Country{}, &Company{}, &Customer{}, &PrimaryAddress{}, &Address{}, &Order{}, &OrderItem{}, &Tag{}, &Note{}, &CustomerTag{})).NotTo(HaveOccurred())
+
+			repo := &CustomerRepository{}
+			AddBeamFor(jtDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			vip := Tag{Name: "vip"}
+			Expect(jtDB.Create(&vip).Error).NotTo(HaveOccurred())
+			cust := Customer{Name: "Alice", Code: "A1", Tags: []Tag{vip}}
+			Expect(jtDB.Create(&cust).Error).NotTo(HaveOccurred())
+
+			Expect(repo.findAnyByTagsName("vip")).To(HaveLen(1))
+
+			// Soft-delete the join link in customer_tags
+			Expect(jtDB.Where("customer_id = ? AND tag_id = ?", cust.ID, vip.ID).Delete(&CustomerTag{}).Error).NotTo(HaveOccurred())
+
+			Expect(repo.findAnyByTagsName("vip")).To(BeEmpty())
+			Expect(repo.findAnyByTagsName("vip", WithUnscoped())).To(HaveLen(1))
+		})
+
+		It("uses the executing tenant DB NamingStrategy when routed via GormTransactionalResolver", func() {
+			GetContainer().Reset()
+
+			defaultDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
+			Expect(err).NotTo(HaveOccurred())
+
+			tenantDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
+				NamingStrategy: tenantNamingStrategy{
+					NamingStrategy: schema.NamingStrategy{TablePrefix: "tenant_"},
+				},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(tenantDB.AutoMigrate(&Country{}, &Company{}, &Customer{}, &PrimaryAddress{}, &Address{}, &Order{}, &OrderItem{}, &Tag{}, &Note{})).NotTo(HaveOccurred())
+
+			Expect(tenantDB.Create(&Customer{
+				Name:      "TenantAlice",
+				Code:      "T-1",
+				Addresses: []Address{{City: "Paris", ZipCode: "75001", Country: "FR"}},
+			}).Error).NotTo(HaveOccurred())
+
+			repo := &TenantCustomerRepository{
+				tenantTx: &staticDBTransactional{db: tenantDB},
+			}
+			AddBeamFor(defaultDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			// Queries tenant_customers.col_name and tenant_addresses (neither exists on defaultDB!)
+			res := repo.findAnyByNameAndAddressesZipCodeOrderByNameAsc("TenantAlice", "75001")
+			Expect(res).To(HaveLen(1))
+			Expect(res[0].Name).To(Equal("TenantAlice"))
+		})
+
+		It("discovers and keeps separate embedded relationships with the same bare name", func() {
+			GetContainer().Reset()
+
+			embDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(embDB.AutoMigrate(&Country{}, &ShipmentCustomer{})).NotTo(HaveOccurred())
+
+			repo := &ShipmentCustomerRepository{}
+			AddBeamFor(embDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			fr := Country{Code: "FR", Name: "France"}
+			de := Country{Code: "DE", Name: "Germany"}
+			Expect(embDB.Create(&fr).Error).NotTo(HaveOccurred())
+			Expect(embDB.Create(&de).Error).NotTo(HaveOccurred())
+
+			Expect(embDB.Create(&ShipmentCustomer{
+				Name:     "CrossBorder",
+				Billing:  PostalBlock{CountryID: &fr.ID},
+				Shipping: PostalBlock{CountryID: &de.ID},
+			}).Error).NotTo(HaveOccurred())
+			Expect(embDB.Create(&ShipmentCustomer{
+				Name:     "Domestic",
+				Billing:  PostalBlock{CountryID: &fr.ID},
+				Shipping: PostalBlock{CountryID: &fr.ID},
+			}).Error).NotTo(HaveOccurred())
+
+			Expect(repo.findAnyByBillingCountryCode("FR")).To(HaveLen(2))
+			Expect(repo.findAnyByShippingCountryCode("DE")).To(HaveLen(1))
+			Expect(repo.findAnyByBillingCountryCodeAndShippingCountryCode("FR", "DE")).To(HaveLen(1))
+			Expect(repo.findAnyByBillingCountryCodeAndShippingCountryCode("FR", "DE")[0].Name).To(Equal("CrossBorder"))
+			Expect(repo.findAnyByBillingCountryCodeAndBillingCountryName("FR", "France")).To(HaveLen(2))
+
+			ordered := repo.findAllByNameLikeOrderByBillingCountryCodeAscShippingCountryCodeDesc("%")
+			Expect(ordered).To(HaveLen(2))
+			Expect(ordered[0].Name).To(Equal("Domestic"))
+			Expect(ordered[1].Name).To(Equal("CrossBorder"))
+		})
+
+		It("memoizes failed suffixes for overlapping field prefixes without exponential backtracking", func() {
+			GetContainer().Reset()
+
+			ovDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
+			Expect(err).NotTo(HaveOccurred())
+
+			repo := &OverlapEntityRepository{}
+			AddBeamFor(ovDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			Expect(repo.findBadByNameOrderByNameAscNameAscNameAscNameAscInvalid).To(BeNil())
+			Expect(repo.findBadByNameIsAndNameIsAndInvalid).To(BeNil())
+		})
+	})
+})

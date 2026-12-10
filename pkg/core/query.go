@@ -2,31 +2,26 @@ package core
 
 import (
 	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/schema"
 
 	. "github.com/BeamFoundry/rays/pkg/lang"
-	. "github.com/BeamFoundry/rays/pkg/util"
+)
+
+const sqlServerDialectorName = "sqlserver"
+
+var quotedTableAliasRegexp = regexp.MustCompile(
+	`(?i)(?:.+?\s+AS\s+|^\s*(?:"[^"]+"|` + "`[^`]+`" + `|\[[^\]]+\]|[\w.]+)\s+)(?:"([^"]+)"|` + "`([^`]+)`" + `|\[([^\]]+)\]|(\w+))\s*$`,
 )
 
 type OrmQueryFunc = func(*gorm.DB) *gorm.DB
 
-/*
-func WithPreload(query string, args ...any) OrmQueryFunc {
-	return func(db *gorm.DB) *gorm.DB {
-		return db.Preload(query, args...)
-	}
-}
-
-func WithJoins(query string, args ...any) OrmQueryFunc {
-	return func(db *gorm.DB) *gorm.DB {
-		return db.Joins(query, args...)
-	}
-}
-*/
-
-// Where Mode
+// Where Mode.
 type whereModeEnum struct {
 	AND,
 	OR whereMode
@@ -36,7 +31,7 @@ type whereMode = Enum[whereModeEnum]
 
 var whereModes whereModeEnum = whereMode{}.New()
 
-// where Operator
+// Where Operator.
 type operatorEnum struct {
 	IS, EQUALS, NOT,
 	GREATERTHAN, AFTER,
@@ -51,9 +46,9 @@ type operatorEnum struct {
 
 type operator = Enum[operatorEnum]
 
-var operators operatorEnum = operator{}.New() // Initialize the struct instance
+var operators operatorEnum = operator{}.New()
 
-// order sort
+// Order sort.
 type orderSortingEnum struct {
 	ASC,
 	DESC orderSorting
@@ -67,10 +62,35 @@ type OrmQuery interface {
 	Query(args ...any) OrmQueryFunc
 }
 
+type relationStep struct {
+	rel               *schema.Relationship
+	relName           string
+	pathKey           string
+	embeddedBindNames []string
+}
+
+func newRelationStep(rel *schema.Relationship) relationStep {
+	pathKey := rel.Name
+	if rel.Field != nil && len(rel.Field.EmbeddedBindNames) > 1 {
+		pathKey = strings.Join(rel.Field.EmbeddedBindNames, ".")
+	}
+	var bindNames []string
+	if rel.Field != nil {
+		bindNames = rel.Field.EmbeddedBindNames
+	}
+	return relationStep{
+		rel:               rel,
+		relName:           rel.Name,
+		pathKey:           pathKey,
+		embeddedBindNames: bindNames,
+	}
+}
+
 type whereQuery struct {
-	field    *reflect.StructField // One of T member
-	mode     whereMode
-	operator operator // Operator to use, See above.
+	field     *schema.Field
+	relations []relationStep
+	mode      whereMode
+	operator  operator
 }
 
 func (this *whereQuery) NumArgs() int {
@@ -84,18 +104,18 @@ func (this *whereQuery) NumArgs() int {
 	}
 }
 
-// operator will be translated from the text parsed and put in uppercase into SQL.
+// Operator translates the parsed operator enum into SQL.
 //
-//   - "IS", "EQUALS" : translates to SQL operator "=" // The default operator if none is specified
-//   - "NOT : translates to SQL operator "<>"
-//   - "GREATERTHAN" or "AFTER" : translates to ">"
-//   - "LESSTHAN", "BEFORE" : translates to "<"
-//   - "GREATERTHANOREQUAL" : translates to ">="
-//   - "LESSTHANOREQUAL" : translates to "<="
-//   - "ISNULL", "NULL" : translates to "IS NULL"
-//   - "ISNOTNULL", "NOTNULL" : translates to "NOT NULL"
-//   - "LIKE", "IN", "BETWEEN": translates to themself
-//   - "NOTLIKE" : "NOT LIKE"
+//   - "IS", "EQUALS": "=" (default operator if none is specified)
+//   - "NOT": "<>"
+//   - "GREATERTHAN", "AFTER": ">"
+//   - "LESSTHAN", "BEFORE": "<"
+//   - "GREATERTHANOREQUAL": ">="
+//   - "LESSTHANOREQUAL": "<="
+//   - "ISNULL", "NULL": "IS NULL"
+//   - "ISNOTNULL", "NOTNULL": "IS NOT NULL"
+//   - "LIKE", "IN", "BETWEEN": translates to itself
+//   - "NOTLIKE": "NOT LIKE"
 //   - "NOTIN": "NOT IN"
 func (this *whereQuery) Operator() string {
 	switch this.operator {
@@ -114,89 +134,701 @@ func (this *whereQuery) Operator() string {
 	case operators.ISNULL, operators.NULL:
 		return "IS NULL"
 	case operators.ISNOTNULL, operators.NOTNULL:
-		return "NOT NULL"
+		return "IS NOT NULL"
 	case operators.NOTLIKE:
 		return "NOT LIKE"
+	case operators.NOTIN:
+		return "NOT IN"
 	default:
 		return this.operator.String()
 	}
 }
 
-func (this *whereQuery) Query(args ...any) OrmQueryFunc {
-	field := CaseUtils(this.field.Name).SnakeCase().String()
-	operator := this.Operator()
-	return func(db *gorm.DB) *gorm.DB {
-		var mode func(any, ...any) *gorm.DB
-		switch this.mode {
-		case whereModes.OR:
-			mode = db.Or
-		default:
-			mode = db.Where
+func (this *whereQuery) isNullCheck() bool {
+	return this.operator == operators.ISNULL || this.operator == operators.NULL
+}
+
+func (this *whereQuery) columnExpr(tableAlias, dbName string, args ...any) clause.Expression {
+	col := clause.Column{Table: tableAlias, Name: dbName}
+	switch this.operator {
+	case operators.NOT:
+		return &binaryOpExpr{column: col, op: " <> ", value: args[0]}
+	case operators.GREATERTHAN, operators.AFTER:
+		return clause.Gt{Column: col, Value: args[0]}
+	case operators.GREATERTHANOREQUAL:
+		return clause.Gte{Column: col, Value: args[0]}
+	case operators.LESSTHAN, operators.BEFORE:
+		return clause.Lt{Column: col, Value: args[0]}
+	case operators.LESSTHANOREQUAL:
+		return clause.Lte{Column: col, Value: args[0]}
+	case operators.ISNULL, operators.NULL:
+		return clause.Eq{Column: col, Value: nil}
+	case operators.ISNOTNULL, operators.NOTNULL:
+		return clause.Neq{Column: col, Value: nil}
+	case operators.LIKE:
+		return clause.Like{Column: col, Value: args[0]}
+	case operators.NOTLIKE:
+		return clause.Not(clause.Like{Column: col, Value: args[0]})
+	case operators.IN:
+		return clause.IN{Column: col, Values: sliceToAny(args[0])}
+	case operators.NOTIN:
+		vals := sliceToAny(args[0])
+		if len(vals) == 0 {
+			return clause.Expr{SQL: "1 = 1"}
 		}
-		sql := String(field + " " + operator)
-		switch this.NumArgs() {
-		case 1:
-			sql = sql.Concat(" ?")
-			return mode(sql.String(), args[0])
-		case 2:
-			sql = sql.Concat(" ? AND ?")
-			return mode(sql.String(), args[0], args[1])
-		}
-		return mode(sql.String())
+		return clause.Not(clause.IN{Column: col, Values: vals})
+	case operators.BETWEEN:
+		return &betweenExpr{column: col, low: args[0], high: args[1]}
+	default:
+		return &binaryOpExpr{column: col, op: " = ", value: args[0]}
 	}
 }
 
 type orderByQuery struct {
-	field *reflect.StructField // One of T member
-	order orderSorting         // ASC or DESC
+	field     *schema.Field
+	relations []relationStep
+	order     orderSorting
 }
 
-/*
-func newOrderByQuery(field, order string) orderByQuery {
-	return orderByQuery{field, order}
+type boundCondition struct {
+	cond *whereQuery
+	args []any
 }
-*/
 
-func (this *orderByQuery) Query(_ ...any) OrmQueryFunc {
-	field := CaseUtils(this.field.Name).SnakeCase().String()
-	return func(db *gorm.DB) *gorm.DB {
-		return db.Order(clause.OrderByColumn{
-			Column: clause.Column{Name: field},
-			Desc:   this.order.Compare(orderSortings.DESC) == 0,
-		})
+type binaryOpExpr struct {
+	value  any
+	op     string
+	column clause.Column
+}
+
+func (b *binaryOpExpr) Build(builder clause.Builder) {
+	builder.WriteQuoted(b.column)
+	writeSQL(builder, b.op)
+	builder.AddVar(builder, b.value)
+}
+
+type betweenExpr struct {
+	low    any
+	high   any
+	column clause.Column
+}
+
+func (b *betweenExpr) Build(builder clause.Builder) {
+	builder.WriteQuoted(b.column)
+	writeSQL(builder, " BETWEEN ")
+	builder.AddVar(builder, b.low)
+	writeSQL(builder, " AND ")
+	builder.AddVar(builder, b.high)
+}
+
+func effectiveParentTable(stmt *gorm.Statement) string {
+	if stmt == nil {
+		return clause.CurrentTable
 	}
-}
-
-/*
-type preloadQuery struct {
-	field   string
-	orderby string
-}
-
-func newPreloadQuery(field, orderby string) preloadQuery {
-	return preloadQuery{field, orderby}
-}
-
-func (this preloadQuery) Query(_ ...any) OrmQueryFunc {
-	field := CaseUtils(this.field).SnakeCase().String()
-	if this.orderby == "" {
-		return func(db *gorm.DB) *gorm.DB {
-			return db.Preload(this.field)
+	if c, ok := stmt.Clauses["FROM"]; ok {
+		if from, ok := c.Expression.(clause.From); ok && len(from.Tables) > 0 {
+			if from.Tables[0].Alias != "" {
+				return from.Tables[0].Alias
+			}
+			if from.Tables[0].Name != "" && from.Tables[0].Name != clause.CurrentTable {
+				return from.Tables[0].Name
+			}
 		}
 	}
-	order := addDefaultOperator(this.orderby, "Asc", reOrderDefaultOperator)
-	orders := reExtractOrder.FindAllStringSubmatch(order, -1)
-	return func(db *gorm.DB) *gorm.DB {
-		return db.Preload(this.field, func(db *gorm.DB) *gorm.DB {
-			columns := []clause.OrderByColumn{}
-			for _, order := range orders {
-				columns = append(columns, clause.OrderByColumn{
-					Column: clause.Column{Name: field + "." + CaseUtils(order[1]).SnakeCase().String()},
-					Desc:   String(order[2]).ToUpperCase().Equals("DESC"),
-				})
+	if stmt.TableExpr != nil {
+		if m := quotedTableAliasRegexp.FindStringSubmatch(stmt.TableExpr.SQL); len(m) == 5 {
+			for _, g := range m[1:] {
+				if g != "" {
+					return g
+				}
 			}
-			return db.Order(clause.OrderBy{Columns: columns})
-		})
+		}
+	}
+	return clause.CurrentTable
+}
+
+type aliasAllocator struct {
+	used   map[string]struct{}
+	prefix string
+	seq    int
+}
+
+func newAliasAllocator(prefix string, stmt *gorm.Statement, parentTable string) *aliasAllocator {
+	used := make(map[string]struct{})
+	if parentTable != "" && parentTable != clause.CurrentTable {
+		used[strings.ToLower(parentTable)] = struct{}{}
+	}
+	if stmt != nil {
+		if stmt.Table != "" {
+			used[strings.ToLower(stmt.Table)] = struct{}{}
+		}
+		if stmt.Schema != nil && stmt.Schema.Table != "" {
+			used[strings.ToLower(stmt.Schema.Table)] = struct{}{}
+		}
+	}
+	return &aliasAllocator{prefix: prefix, used: used}
+}
+
+func (a *aliasAllocator) next() string {
+	for {
+		a.seq++
+		candidate := a.prefix + strconv.Itoa(a.seq)
+		key := strings.ToLower(candidate)
+		if _, exists := a.used[key]; !exists {
+			a.used[key] = struct{}{}
+			return candidate
+		}
 	}
 }
-*/
+
+func resolveLiveField(s *schema.Schema, f *schema.Field) *schema.Field {
+	if s != nil {
+		if live, ok := s.FieldsByBindName[f.BindName()]; ok {
+			return live
+		}
+	}
+	return f
+}
+
+func resolveLiveRelation(s *schema.Schema, step relationStep) *schema.Relationship {
+	if s == nil {
+		return step.rel
+	}
+	s.Relationships.Mux.RLock()
+	defer s.Relationships.Mux.RUnlock()
+
+	if len(step.embeddedBindNames) > 1 {
+		cur := &s.Relationships
+		for _, part := range step.embeddedBindNames[:len(step.embeddedBindNames)-1] {
+			cur = cur.EmbeddedRelations[part]
+			if cur == nil {
+				return step.rel
+			}
+		}
+		if rel := cur.Relations[step.relName]; rel != nil {
+			return rel
+		}
+	}
+	if rel := s.Relationships.Relations[step.relName]; rel != nil {
+		return rel
+	}
+	return step.rel
+}
+
+type tableAliasBuilder struct {
+	clause.Builder
+	tableAlias string
+}
+
+func (t *tableAliasBuilder) WriteQuoted(field any) {
+	if col, ok := field.(clause.Column); ok && col.Table == clause.CurrentTable {
+		col.Table = t.tableAlias
+		t.Builder.WriteQuoted(col)
+		return
+	}
+	t.Builder.WriteQuoted(field)
+}
+
+type aliasedExpr struct {
+	expr       clause.Expression
+	tableAlias string
+}
+
+func (a *aliasedExpr) Build(builder clause.Builder) {
+	a.expr.Build(&tableAliasBuilder{Builder: builder, tableAlias: a.tableAlias})
+}
+
+type existsExpr struct {
+	rel          *schema.Relationship
+	db           *gorm.DB
+	parentTable  string
+	alias        string
+	joinAlias    string
+	conditions   []clause.Expression
+	nestedExists []*existsExpr
+	unscoped     bool
+	negated      bool
+}
+
+func (e *existsExpr) Build(builder clause.Builder) {
+	if e.negated {
+		writeSQL(builder, "NOT ")
+	}
+	writeSQL(builder, "EXISTS (SELECT 1 FROM ")
+	builder.WriteQuoted(clause.Table{Name: e.rel.FieldSchema.Table, Alias: e.alias})
+
+	var whereExprs []clause.Expression
+	if e.rel.Type == schema.Many2Many && e.rel.JoinTable != nil {
+		var onExprs []clause.Expression
+		for _, ref := range e.rel.References {
+			if ref.OwnPrimaryKey {
+				whereExprs = append(whereExprs, clause.Eq{
+					Column: clause.Column{Table: e.parentTable, Name: ref.PrimaryKey.DBName},
+					Value:  clause.Column{Table: e.joinAlias, Name: ref.ForeignKey.DBName},
+				})
+			} else {
+				onExprs = append(onExprs, clause.Eq{
+					Column: clause.Column{Table: e.alias, Name: ref.PrimaryKey.DBName},
+					Value:  clause.Column{Table: e.joinAlias, Name: ref.ForeignKey.DBName},
+				})
+			}
+		}
+		if !e.unscoped {
+			onExprs = append(onExprs, schemaQueryClauseExprs(e.db, e.rel.JoinTable, e.joinAlias)...)
+		}
+		writeSQL(builder, " INNER JOIN ")
+		builder.WriteQuoted(clause.Table{Name: e.rel.JoinTable.Table, Alias: e.joinAlias})
+		writeSQL(builder, " ON ")
+		writeAndExprs(builder, onExprs)
+	} else {
+		whereExprs = append(whereExprs, buildJoinConditions(e.rel, e.parentTable, e.alias)...)
+	}
+
+	if !e.unscoped {
+		whereExprs = append(whereExprs, schemaQueryClauseExprs(e.db, e.rel.FieldSchema, e.alias)...)
+	}
+	whereExprs = append(whereExprs, e.conditions...)
+	for _, nested := range e.nestedExists {
+		whereExprs = append(whereExprs, nested)
+	}
+
+	writeSQL(builder, " WHERE ")
+	writeAndExprs(builder, whereExprs)
+	writeByte(builder, ')')
+}
+
+type relationGroup struct {
+	rel          *schema.Relationship
+	schema       *schema.Schema
+	childrenBy   map[string]*relationGroup
+	parentTable  string
+	alias        string
+	joinAlias    string
+	conditions   []clause.Expression
+	children     []*relationGroup
+	negatedChild []*existsExpr
+}
+
+func (g *relationGroup) getOrCreateChild(step relationStep, alloc *aliasAllocator) *relationGroup {
+	if g.childrenBy == nil {
+		g.childrenBy = make(map[string]*relationGroup)
+	}
+	if existing, ok := g.childrenBy[step.pathKey]; ok {
+		return existing
+	}
+	liveRel := resolveLiveRelation(g.schema, step)
+	alias := alloc.next()
+	child := &relationGroup{
+		rel:         liveRel,
+		schema:      liveRel.FieldSchema,
+		parentTable: g.alias,
+		alias:       alias,
+	}
+	if liveRel.Type == schema.Many2Many {
+		child.joinAlias = alloc.next()
+	}
+	g.childrenBy[step.pathKey] = child
+	g.children = append(g.children, child)
+	return child
+}
+
+func (g *relationGroup) toExistsExpr(ctx queryBuildCtx) *existsExpr {
+	expr := &existsExpr{
+		rel:          g.rel,
+		db:           ctx.db,
+		parentTable:  g.parentTable,
+		alias:        g.alias,
+		joinAlias:    g.joinAlias,
+		conditions:   g.conditions,
+		nestedExists: make([]*existsExpr, 0, len(g.children)+len(g.negatedChild)),
+		unscoped:     ctx.unscoped,
+	}
+	for _, child := range g.children {
+		expr.nestedExists = append(expr.nestedExists, child.toExistsExpr(ctx))
+	}
+	expr.nestedExists = append(expr.nestedExists, g.negatedChild...)
+	return expr
+}
+
+type queryBuildCtx struct {
+	db            *gorm.DB
+	rootSchema    *schema.Schema
+	alloc         *aliasAllocator
+	parentTable   string
+	dialectorName string
+	unscoped      bool
+}
+
+func newQueryBuildCtx(prefix string, stmt *gorm.Statement) queryBuildCtx {
+	parentTable := effectiveParentTable(stmt)
+	var db *gorm.DB
+	var rootSchema *schema.Schema
+	dialectorName := ""
+	unscoped := false
+	if stmt != nil {
+		db = stmt.DB
+		rootSchema = stmt.Schema
+		unscoped = stmt.Unscoped
+		if db != nil && db.Dialector != nil {
+			dialectorName = db.Name()
+		}
+	}
+	return queryBuildCtx{
+		db:            db,
+		rootSchema:    rootSchema,
+		alloc:         newAliasAllocator(prefix, stmt, parentTable),
+		parentTable:   parentTable,
+		dialectorName: dialectorName,
+		unscoped:      unscoped,
+	}
+}
+
+type whereExpr struct {
+	bound []boundCondition
+}
+
+func (w *whereExpr) Build(builder clause.Builder) {
+	stmt, _ := builder.(*gorm.Statement)
+	ctx := newQueryBuildCtx("_rel_", stmt)
+	if stmt != nil && ctx.parentTable != clause.CurrentTable {
+		stmt.Table = ctx.parentTable
+	}
+
+	// Group conditions in Disjunctive Normal Form (OR of AND-branches), matching Spring Data JPA.
+	var branches [][]boundCondition
+	for i, bc := range w.bound {
+		if i == 0 || bc.cond.mode == whereModes.OR {
+			branches = append(branches, []boundCondition{bc})
+		} else {
+			branches[len(branches)-1] = append(branches[len(branches)-1], bc)
+		}
+	}
+
+	orExprs := make([]clause.Expression, 0, len(branches))
+	for _, branch := range branches {
+		orExprs = append(orExprs, buildAndBranchExpr(branch, ctx))
+	}
+
+	if len(orExprs) == 1 {
+		orExprs[0].Build(builder)
+		return
+	}
+	clause.Or(orExprs...).Build(builder)
+}
+
+func buildAndBranchExpr(branch []boundCondition, ctx queryBuildCtx) clause.Expression {
+	var exprs []clause.Expression
+	rootGroup := &relationGroup{schema: ctx.rootSchema, alias: ctx.parentTable}
+
+	for _, bc := range branch {
+		cond := bc.cond
+		if len(cond.relations) == 0 {
+			liveField := resolveLiveField(ctx.rootSchema, cond.field)
+			exprs = append(exprs, cond.columnExpr(ctx.parentTable, liveField.DBName, bc.args...))
+			continue
+		}
+
+		// Relation-level IsNull / Null -> NOT EXISTS on the leaf relation.
+		if cond.field == nil && cond.isNullCheck() {
+			parent := rootGroup
+			for _, step := range cond.relations[:len(cond.relations)-1] {
+				parent = parent.getOrCreateChild(step, ctx.alloc)
+			}
+			leafRel := resolveLiveRelation(parent.schema, cond.relations[len(cond.relations)-1])
+			alias := ctx.alloc.next()
+			neg := &existsExpr{
+				rel:         leafRel,
+				db:          ctx.db,
+				parentTable: parent.alias,
+				alias:       alias,
+				unscoped:    ctx.unscoped,
+				negated:     true,
+			}
+			if leafRel.Type == schema.Many2Many {
+				neg.joinAlias = ctx.alloc.next()
+			}
+			if len(cond.relations) == 1 {
+				exprs = append(exprs, neg)
+			} else {
+				parent.negatedChild = append(parent.negatedChild, neg)
+			}
+			continue
+		}
+
+		// Positive relation path: conditions in the same AND-branch share the same relation node
+		// so multiple predicates on a relation must match the same child record.
+		node := rootGroup
+		for _, step := range cond.relations {
+			node = node.getOrCreateChild(step, ctx.alloc)
+		}
+		if cond.field != nil {
+			liveField := resolveLiveField(node.schema, cond.field)
+			node.conditions = append(node.conditions, cond.columnExpr(node.alias, liveField.DBName, bc.args...))
+		}
+	}
+
+	for _, child := range rootGroup.children {
+		exprs = append(exprs, child.toExistsExpr(ctx))
+	}
+
+	if len(exprs) == 1 {
+		return exprs[0]
+	}
+	return clause.And(exprs...)
+}
+
+func hasReorderClause(expr clause.Expression) bool {
+	ob, ok := expr.(clause.OrderBy)
+	if !ok {
+		return false
+	}
+	for _, col := range ob.Columns {
+		if col.Reorder {
+			return true
+		}
+	}
+	return false
+}
+
+func buildOrderByClauseBuilder(
+	existing clause.Expression,
+	variadic clause.Expression,
+	parsed []*orderByQuery,
+	appendPK bool,
+) clause.ClauseBuilder {
+	return func(c clause.Clause, builder clause.Builder) {
+		later := c.Expression
+		comp := &compositeOrderExpr{
+			appendPK: appendPK,
+		}
+		switch {
+		case hasReorderClause(later):
+			comp.later = later
+		case hasReorderClause(variadic):
+			comp.variadic = variadic
+			comp.later = later
+		default:
+			comp.existing = existing
+			comp.parsed = parsed
+			comp.variadic = variadic
+			comp.later = later
+		}
+
+		writeSQL(builder, "ORDER BY ")
+		comp.Build(builder)
+	}
+}
+
+type compositeOrderExpr struct {
+	existing clause.Expression
+	variadic clause.Expression
+	later    clause.Expression
+	parsed   []*orderByQuery
+	appendPK bool
+}
+
+func (c *compositeOrderExpr) Build(builder clause.Builder) {
+	stmt, _ := builder.(*gorm.Statement)
+	ctx := newQueryBuildCtx("_ord_", stmt)
+	written := false
+
+	writeSep := func() {
+		if written {
+			writeByte(builder, ',')
+		}
+		written = true
+	}
+
+	if c.existing != nil {
+		writeSep()
+		c.existing.Build(builder)
+	}
+
+	for _, o := range c.parsed {
+		writeSep()
+		buildOrderItem(builder, o, ctx)
+	}
+
+	if c.variadic != nil {
+		writeSep()
+		c.variadic.Build(builder)
+	}
+
+	if c.later != nil {
+		writeSep()
+		c.later.Build(builder)
+	}
+
+	if c.appendPK {
+		writeSep()
+		builder.WriteQuoted(clause.Column{Table: ctx.parentTable, Name: clause.PrimaryKey})
+	}
+}
+
+func buildOrderItem(builder clause.Builder, o *orderByQuery, ctx queryBuildCtx) {
+	if len(o.relations) == 0 {
+		liveField := resolveLiveField(ctx.rootSchema, o.field)
+		builder.WriteQuoted(clause.Column{Table: ctx.parentTable, Name: liveField.DBName})
+		if o.order.Compare(orderSortings.DESC) == 0 {
+			writeSQL(builder, " DESC")
+		}
+		return
+	}
+
+	buildOrderSubquery(builder, o, ctx)
+	if o.order.Compare(orderSortings.DESC) == 0 {
+		writeSQL(builder, " DESC")
+	}
+}
+
+func buildOrderSubquery(builder clause.Builder, o *orderByQuery, ctx queryBuildCtx) {
+	// Build a correlated scalar subquery with a deterministic primary-key tiebreaker and LIMIT 1
+	// (or TOP 1 on SQL Server). This preserves parent row cardinality even when a HasOne foreign
+	// key lacks a DB unique constraint and never interferes with caller-supplied FROM / JOIN clauses.
+	curSchema := ctx.rootSchema
+	rels := make([]*schema.Relationship, len(o.relations))
+	aliases := make([]string, len(o.relations))
+	for i, step := range o.relations {
+		liveRel := resolveLiveRelation(curSchema, step)
+		rels[i] = liveRel
+		aliases[i] = ctx.alloc.next()
+		curSchema = liveRel.FieldSchema
+	}
+
+	leafAlias := aliases[len(aliases)-1]
+	leafField := resolveLiveField(curSchema, o.field)
+	isSQLServer := ctx.dialectorName == sqlServerDialectorName
+
+	if isSQLServer {
+		writeSQL(builder, "(SELECT TOP 1 ")
+	} else {
+		writeSQL(builder, "(SELECT ")
+	}
+	builder.WriteQuoted(clause.Column{Table: leafAlias, Name: leafField.DBName})
+	writeSQL(builder, " FROM ")
+	builder.WriteQuoted(clause.Table{Name: rels[0].FieldSchema.Table, Alias: aliases[0]})
+
+	for i := 1; i < len(rels); i++ {
+		writeSQL(builder, " INNER JOIN ")
+		builder.WriteQuoted(clause.Table{Name: rels[i].FieldSchema.Table, Alias: aliases[i]})
+		writeSQL(builder, " ON ")
+		onExprs := buildJoinConditions(rels[i], aliases[i-1], aliases[i])
+		if !ctx.unscoped {
+			onExprs = append(onExprs, schemaQueryClauseExprs(ctx.db, rels[i].FieldSchema, aliases[i])...)
+		}
+		writeAndExprs(builder, onExprs)
+	}
+
+	whereExprs := buildJoinConditions(rels[0], ctx.parentTable, aliases[0])
+	if !ctx.unscoped {
+		whereExprs = append(whereExprs, schemaQueryClauseExprs(ctx.db, rels[0].FieldSchema, aliases[0])...)
+	}
+	writeSQL(builder, " WHERE ")
+	writeAndExprs(builder, whereExprs)
+
+	var tieBreakers []clause.Column
+	for i, rel := range rels {
+		for _, pk := range rel.FieldSchema.PrimaryFields {
+			tieBreakers = append(tieBreakers, clause.Column{Table: aliases[i], Name: pk.DBName})
+		}
+	}
+	if len(tieBreakers) > 0 {
+		writeSQL(builder, " ORDER BY ")
+		for i, col := range tieBreakers {
+			if i > 0 {
+				writeByte(builder, ',')
+			}
+			builder.WriteQuoted(col)
+		}
+	}
+
+	if isSQLServer {
+		writeByte(builder, ')')
+	} else {
+		writeSQL(builder, " LIMIT 1)")
+	}
+}
+
+func buildJoinConditions(rel *schema.Relationship, parentTable, targetAlias string) []clause.Expression {
+	exprs := make([]clause.Expression, 0, len(rel.References))
+	for _, ref := range rel.References {
+		switch {
+		case ref.OwnPrimaryKey:
+			exprs = append(exprs, clause.Eq{
+				Column: clause.Column{Table: parentTable, Name: ref.PrimaryKey.DBName},
+				Value:  clause.Column{Table: targetAlias, Name: ref.ForeignKey.DBName},
+			})
+		case ref.PrimaryValue == "":
+			exprs = append(exprs, clause.Eq{
+				Column: clause.Column{Table: parentTable, Name: ref.ForeignKey.DBName},
+				Value:  clause.Column{Table: targetAlias, Name: ref.PrimaryKey.DBName},
+			})
+		default:
+			exprs = append(exprs, clause.Eq{
+				Column: clause.Column{Table: targetAlias, Name: ref.ForeignKey.DBName},
+				Value:  ref.PrimaryValue,
+			})
+		}
+	}
+	return exprs
+}
+
+func schemaQueryClauseExprs(db *gorm.DB, s *schema.Schema, tableAlias string) []clause.Expression {
+	if len(s.QueryClauses) == 0 {
+		return nil
+	}
+	tmpStmt := gorm.Statement{
+		DB:      db,
+		Table:   tableAlias,
+		Schema:  s,
+		Clauses: map[string]clause.Clause{},
+	}
+	for _, qc := range s.QueryClauses {
+		tmpStmt.AddClause(qc)
+	}
+	c, ok := tmpStmt.Clauses["WHERE"]
+	if !ok {
+		return nil
+	}
+	where, ok := c.Expression.(clause.Where)
+	if !ok {
+		return nil
+	}
+	exprs := make([]clause.Expression, 0, len(where.Exprs))
+	for _, expr := range where.Exprs {
+		exprs = append(exprs, &aliasedExpr{expr: expr, tableAlias: tableAlias})
+	}
+	return exprs
+}
+
+func writeAndExprs(builder clause.Builder, exprs []clause.Expression) {
+	for i, expr := range exprs {
+		if i > 0 {
+			writeSQL(builder, " AND ")
+		}
+		expr.Build(builder)
+	}
+}
+
+func writeSQL(builder clause.Builder, s string) {
+	if _, err := builder.WriteString(s); err != nil {
+		//nolint:errcheck // GORM AddError stores error on builder and returns it
+		builder.AddError(err)
+	}
+}
+
+func writeByte(builder clause.Builder, b byte) {
+	if err := builder.WriteByte(b); err != nil {
+		//nolint:errcheck // GORM AddError stores error on builder and returns it
+		builder.AddError(err)
+	}
+}
+
+func sliceToAny(v any) []any {
+	rv := reflect.ValueOf(v)
+	res := make([]any, rv.Len())
+	for i := range rv.Len() {
+		res[i] = rv.Index(i).Interface()
+	}
+	return res
+}

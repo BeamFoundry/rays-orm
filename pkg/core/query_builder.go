@@ -2,12 +2,14 @@ package core
 
 import (
 	"errors"
-	"iter"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/schema"
 
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
@@ -15,30 +17,52 @@ import (
 	. "github.com/BeamFoundry/rays/pkg/util/stream"
 )
 
+const (
+	maxRelationDepth     = 10
+	illegalArgumentError = "IllegalArgumentError"
+	prefixBy             = "By"
+	conjunctionAnd       = "And"
+	conjunctionOr        = "Or"
+	orderByKeyword       = "OrderBy"
+	dirAsc               = "Asc"
+	dirDesc              = "Desc"
+	orderByClauseName    = "ORDER BY"
+)
+
+type operatorToken struct {
+	name string
+	op   operator
+}
+
+type matchCandidate struct {
+	field *schema.Field
+	rel   *schema.Relationship
+	name  string
+}
+
+type expectedArg struct {
+	field       *schema.Field
+	stringOnly  bool
+	sliceOfType bool
+}
+
 type gormQueryBuilder[T any, ID comparable] struct {
-	logger    Logging
-	fields    iter.Seq2[string, *reflect.StructField]
-	operators []string
+	logger          Logging
+	schema          *schema.Schema
+	schemaErr       error
+	candidatesCache map[*schema.Schema][]matchCandidate
+	operators       []operatorToken
+	nullOperators   []operatorToken
 }
 
 func (this gormQueryBuilder[T, ID]) New(logger Logging) *gormQueryBuilder[T, ID] {
 	this.logger = logger
-	entity := reflect.TypeFor[T]()
+	this.candidatesCache = make(map[*schema.Schema][]matchCandidate)
 
-	fields := slices.SortedFunc(entity.Fields(), func(a, b reflect.StructField) int {
-		return strings.Compare(b.Name, a.Name)
-	})
+	var model T
+	this.schema, this.schemaErr = schema.Parse(&model, &sync.Map{}, schema.NamingStrategy{})
 
-	this.fields = func(yield func(string, *reflect.StructField) bool) {
-		for _, field := range fields {
-			if !yield(field.Name, &field) {
-				return
-			}
-		}
-	}
-
-	sortFunc := func(a, b string) int { return strings.Compare(b, a) }
-	ops := []string{
+	opNames := []string{
 		"GreaterThanOrEqual", "LessThanOrEqual",
 		"IsNotNull", "NotNull",
 		"GreaterThan", "LessThan",
@@ -47,99 +71,362 @@ func (this gormQueryBuilder[T, ID]) New(logger Logging) *gormQueryBuilder[T, ID]
 		"After", "Before", "Null", "Like",
 		"Not", "In", "Is",
 	}
-	this.operators = slices.SortedFunc(slices.Values(ops), sortFunc)
+	this.operators = buildOperatorTokens(opNames)
+	this.nullOperators = buildOperatorTokens([]string{"IsNotNull", "NotNull", "IsNull", "Null"})
 	return &this
 }
 
-func (this *gormQueryBuilder[T, ID]) parseOrderByQuery(s string) (*orderByQuery, string, Error) {
-	o := &orderByQuery{
-		order: orderSortings.ASC,
-	}
-
-	for name, field := range this.fields {
-		if !String(s).StartsWith(name) {
-			continue
+func buildOperatorTokens(names []string) []operatorToken {
+	sorted := slices.SortedFunc(slices.Values(names), func(a, b string) int {
+		if len(b) != len(a) {
+			return len(b) - len(a)
 		}
-		rest := s[len(name):]
-		o.field = field
-		switch {
-		case rest == "":
-		case String(rest).StartsWith("Asc"):
-			rest = rest[3:]
-		case String(rest).StartsWith("Desc"):
-			rest = rest[4:]
-			o.order = orderSortings.DESC
-		default:
+		return strings.Compare(b, a)
+	})
+	tokens := make([]operatorToken, 0, len(sorted))
+	for _, name := range sorted {
+		var op operator
+		if err := (&op).From(strings.ToUpper(name)); err == nil {
+			tokens = append(tokens, operatorToken{name: name, op: op})
 		}
-		return o, rest, nil
 	}
-	return nil, "", NewError("IllegalArgumentError", "Could not match a valid T field for condition")
+	return tokens
 }
 
-func (this *gormQueryBuilder[T, ID]) parseWhereQuery(s string) (*whereQuery, string, Error) {
-	w := &whereQuery{
-		mode:     whereModes.AND,
-		operator: operators.IS,
+func collectRelationships(rels *schema.Relationships) []*schema.Relationship {
+	var result []*schema.Relationship
+	seen := make(map[string]struct{})
+	var walk func(r *schema.Relationships)
+	walk = func(r *schema.Relationships) {
+		r.Mux.RLock()
+		defer r.Mux.RUnlock()
+		for _, rel := range r.Relations {
+			if rel.Field == nil || !rel.Field.StructField.IsExported() || rel.FieldSchema == nil {
+				continue
+			}
+			key := newRelationStep(rel).pathKey
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			result = append(result, rel)
+		}
+		for _, sub := range r.EmbeddedRelations {
+			walk(sub)
+		}
 	}
-	switch {
-	case String(s).StartsWith("By"):
-		s = s[2:]
-	case String(s).StartsWith("And"):
-		s = s[3:]
-	case String(s).StartsWith("Or"):
-		s = s[2:]
-		w.mode = whereModes.OR
-	default:
-		return nil, "", NewError("IllegalArgumentError", "Expected 'And' or 'Or' between conditions")
+	walk(rels)
+	return result
+}
+
+func (this *gormQueryBuilder[T, ID]) candidatesFor(s *schema.Schema) []matchCandidate {
+	if cached, ok := this.candidatesCache[s]; ok {
+		return cached
 	}
 
-	for name, field := range this.fields {
-		if !String(s).StartsWith(name) {
+	seen := make(map[string]int)
+	var candidates []matchCandidate
+
+	for _, f := range s.Fields {
+		if f.DBName == "" || !f.StructField.IsExported() {
 			continue
 		}
-		rest := s[len(name):]
-		w.field = field
-		if rest == "" || String(rest).StartsWith("And") || String(rest).StartsWith("Or") {
-			return w, rest, nil
+		name := fieldMatchName(s.ModelType, f)
+		if prevIdx, exists := seen[name]; exists {
+			if len(f.BindNames) < len(candidates[prevIdx].field.BindNames) {
+				candidates[prevIdx].field = f
+			}
+			continue
 		}
-		for _, opStr := range this.operators {
-			if String(rest).StartsWith(opStr) {
-				rest = rest[len(opStr):]
-				var op operator
-				if err := (&op).From(String(opStr).ToUpperCase().String()); err == nil {
-					w.operator = op
+		seen[name] = len(candidates)
+		candidates = append(candidates, matchCandidate{name: name, field: f})
+	}
+
+	for _, rel := range collectRelationships(&s.Relationships) {
+		name := fieldMatchName(s.ModelType, rel.Field)
+		candidates = append(candidates, matchCandidate{name: name, rel: rel})
+	}
+
+	slices.SortFunc(candidates, func(a, b matchCandidate) int {
+		if len(b.name) != len(a.name) {
+			return len(b.name) - len(a.name)
+		}
+		if a.field != nil && b.field == nil {
+			return -1
+		}
+		if a.field == nil && b.field != nil {
+			return 1
+		}
+		return strings.Compare(b.name, a.name)
+	})
+
+	this.candidatesCache[s] = candidates
+	return candidates
+}
+
+func hasEmbeddedPrefix(sf *reflect.StructField) bool {
+	return strings.Contains(strings.ToUpper(sf.Tag.Get("gorm")), "EMBEDDEDPREFIX:")
+}
+
+func fieldMatchName(rootType reflect.Type, f *schema.Field) string {
+	if len(f.BindNames) == 1 {
+		return f.BindNames[0]
+	}
+
+	curType := rootType
+	parts := make([]string, 0, len(f.BindNames))
+	for i, part := range f.BindNames {
+		isLast := i == len(f.BindNames)-1
+		sf, _ := curType.FieldByName(part)
+		if !sf.Anonymous || isLast || hasEmbeddedPrefix(&sf) {
+			parts = append(parts, part)
+		}
+		curType = sf.Type
+		for curType.Kind() == reflect.Pointer {
+			curType = curType.Elem()
+		}
+	}
+	return strings.Join(parts, "")
+}
+
+func hasConditionBoundary(s string) bool {
+	return s == "" || strings.HasPrefix(s, conjunctionAnd) || strings.HasPrefix(s, conjunctionOr)
+}
+
+func (this *gormQueryBuilder[T, ID]) parseFirstCondition(s string) ([]*whereQuery, Error) {
+	rest := strings.TrimPrefix(s, prefixBy)
+	if rest == "" {
+		return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
+	}
+	return this.parseConditionAtSchema(this.schema, nil, whereModes.AND, rest, 0, make(map[string]struct{}))
+}
+
+func (this *gormQueryBuilder[T, ID]) parseNextConditions(s string, failed map[string]struct{}) ([]*whereQuery, Error) {
+	if s == "" {
+		return nil, nil
+	}
+	if _, knownFail := failed[s]; knownFail {
+		return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
+	}
+
+	mode := whereModes.AND
+	rest := s
+	if strings.HasPrefix(rest, conjunctionAnd) {
+		rest = rest[len(conjunctionAnd):]
+	} else {
+		rest = rest[len(conjunctionOr):]
+		mode = whereModes.OR
+	}
+
+	if rest == "" {
+		failed[s] = struct{}{}
+		return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
+	}
+
+	res, err := this.parseConditionAtSchema(this.schema, nil, mode, rest, 0, failed)
+	if err != nil {
+		failed[s] = struct{}{}
+		return nil, err
+	}
+	return res, nil
+}
+
+func (this *gormQueryBuilder[T, ID]) parseConditionAtSchema(
+	curSchema *schema.Schema,
+	relPath []relationStep,
+	mode whereMode,
+	s string,
+	depth int,
+	failed map[string]struct{},
+) ([]*whereQuery, Error) {
+	for _, cand := range this.candidatesFor(curSchema) {
+		if !strings.HasPrefix(s, cand.name) {
+			continue
+		}
+		rest := s[len(cand.name):]
+
+		if cand.field != nil {
+			// Try explicit operators (longest first).
+			for _, tok := range this.operators {
+				if !strings.HasPrefix(rest, tok.name) {
+					continue
 				}
-				return w, rest, nil
+				afterOp := rest[len(tok.name):]
+				if !hasConditionBoundary(afterOp) {
+					continue
+				}
+				tail, err := this.parseNextConditions(afterOp, failed)
+				if err != nil {
+					continue
+				}
+				w := &whereQuery{
+					field:     cand.field,
+					relations: relPath,
+					mode:      mode,
+					operator:  tok.op,
+				}
+				return append([]*whereQuery{w}, tail...), nil
+			}
+
+			// Try implicit IS operator.
+			if hasConditionBoundary(rest) {
+				tail, err := this.parseNextConditions(rest, failed)
+				if err == nil {
+					w := &whereQuery{
+						field:     cand.field,
+						relations: relPath,
+						mode:      mode,
+						operator:  operators.IS,
+					}
+					return append([]*whereQuery{w}, tail...), nil
+				}
+			}
+			continue
+		}
+
+		if cand.rel != nil && depth < maxRelationDepth {
+			nextPath := make([]relationStep, len(relPath)+1)
+			copy(nextPath, relPath)
+			nextPath[len(relPath)] = newRelationStep(cand.rel)
+
+			// 1. Descend into the related schema to filter on a nested field or sub-relation.
+			if rest != "" {
+				if res, err := this.parseConditionAtSchema(cand.rel.FieldSchema, nextPath, mode, rest, depth+1, failed); err == nil {
+					return res, nil
+				}
+			}
+
+			// 2. Match relation-level nullability checks (e.g. ByAddressIsNull / ByAddressesIsNotNull).
+			for _, tok := range this.nullOperators {
+				if !strings.HasPrefix(rest, tok.name) {
+					continue
+				}
+				afterOp := rest[len(tok.name):]
+				if !hasConditionBoundary(afterOp) {
+					continue
+				}
+				tail, err := this.parseNextConditions(afterOp, failed)
+				if err != nil {
+					continue
+				}
+				w := &whereQuery{
+					relations: nextPath,
+					mode:      mode,
+					operator:  tok.op,
+				}
+				return append([]*whereQuery{w}, tail...), nil
 			}
 		}
-		return nil, "", NewError("IllegalArgumentError", "Invalid operator")
 	}
-	return nil, "", NewError("IllegalArgumentError", "Could not match a valid T field for condition")
+
+	return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
+}
+
+func (this *gormQueryBuilder[T, ID]) parseOrders(s string, failed map[string]struct{}) ([]*orderByQuery, Error) {
+	if s == "" {
+		return nil, nil
+	}
+	if _, knownFail := failed[s]; knownFail {
+		return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
+	}
+	res, err := this.parseOrderAtSchema(this.schema, nil, s, 0, failed)
+	if err != nil {
+		failed[s] = struct{}{}
+		return nil, err
+	}
+	return res, nil
+}
+
+func (this *gormQueryBuilder[T, ID]) parseOrderAtSchema(
+	curSchema *schema.Schema,
+	relPath []relationStep,
+	s string,
+	depth int,
+	failed map[string]struct{},
+) ([]*orderByQuery, Error) {
+	var toManyErr Error
+
+	for _, cand := range this.candidatesFor(curSchema) {
+		if !strings.HasPrefix(s, cand.name) {
+			continue
+		}
+		rest := s[len(cand.name):]
+
+		if cand.field != nil {
+			// Explicit Asc.
+			if strings.HasPrefix(rest, dirAsc) {
+				if tail, err := this.parseOrders(rest[len(dirAsc):], failed); err == nil {
+					o := &orderByQuery{field: cand.field, relations: relPath, order: orderSortings.ASC}
+					return append([]*orderByQuery{o}, tail...), nil
+				}
+			}
+			// Explicit Desc.
+			if strings.HasPrefix(rest, dirDesc) {
+				if tail, err := this.parseOrders(rest[len(dirDesc):], failed); err == nil {
+					o := &orderByQuery{field: cand.field, relations: relPath, order: orderSortings.DESC}
+					return append([]*orderByQuery{o}, tail...), nil
+				}
+			}
+			// Implicit Asc.
+			if tail, err := this.parseOrders(rest, failed); err == nil {
+				o := &orderByQuery{field: cand.field, relations: relPath, order: orderSortings.ASC}
+				return append([]*orderByQuery{o}, tail...), nil
+			}
+			continue
+		}
+
+		if cand.rel != nil {
+			if cand.rel.Type == schema.HasMany || cand.rel.Type == schema.Many2Many {
+				toManyErr = NewError(illegalArgumentError, "Ordering by a to-many relationship field is not supported")
+				continue
+			}
+			if depth < maxRelationDepth && rest != "" {
+				nextPath := make([]relationStep, len(relPath)+1)
+				copy(nextPath, relPath)
+				nextPath[len(relPath)] = newRelationStep(cand.rel)
+				if res, err := this.parseOrderAtSchema(cand.rel.FieldSchema, nextPath, rest, depth+1, failed); err == nil {
+					return res, nil
+				}
+			}
+		}
+	}
+
+	if toManyErr != nil {
+		return nil, toManyErr
+	}
+	return nil, NewError(illegalArgumentError, "Could not match a valid T field for condition")
 }
 
 func (this *gormQueryBuilder[T, ID]) Build(function *reflect.StructField) (*gormQuery[T, ID], Error) {
+	if this.schemaErr != nil {
+		return nil, NewWrappedError(illegalArgumentError, this.schemaErr)
+	}
+
 	name := CaseUtils(function.Name).Capitalize().String()
 
-	// 1. Verify Prefix
+	// 1. Verify Prefix.
 	if !String(name).StartsWith("Find") && !String(name).StartsWith("Query") && !String(name).StartsWith("List") && !String(name).StartsWith("Stream") {
-		return nil, NewError("IllegalArgumentError", "Function name must start with Find, Query, List, or Stream")
+		return nil, NewError(illegalArgumentError, "Function name must start with Find, Query, List, or Stream")
 	}
 
-	// 2. Find the "By" separator
-	byIndex := Strings(name).Index("By")
+	// 2. Find the "By" separator.
+	byIndex := Strings(name).Index(prefixBy)
 	if byIndex == -1 {
-		return nil, NewError("IllegalArgumentError", "Function name must contain 'By'")
+		return nil, NewError(illegalArgumentError, "Function name must contain 'By'")
 	}
 
-	// 3. Extract the Condition and OrderBy segments
+	// 3. Extract the Condition and OrderBy segments.
 	predicateStr := name[byIndex:]
 	conditionStr := predicateStr
 	orderStr := ""
 
-	orderByIndex := Strings(predicateStr).LastIndex("OrderBy")
+	orderByIndex := Strings(predicateStr).LastIndex(orderByKeyword)
 	if orderByIndex != -1 {
 		conditionStr = predicateStr[:orderByIndex]
-		orderStr = predicateStr[orderByIndex+7:] // Skip "OrderBy"
+		orderStr = predicateStr[orderByIndex+len(orderByKeyword):]
+		if orderStr == "" {
+			return nil, NewError(illegalArgumentError, "Expected field name after 'OrderBy'")
+		}
 	}
 
 	query := &gormQuery[T, ID]{
@@ -149,32 +436,26 @@ func (this *gormQueryBuilder[T, ID]) Build(function *reflect.StructField) (*gorm
 
 	this.logger.Debug("Analyzing function", "name", name, "predicate", predicateStr, "condition", conditionStr, "order", orderStr)
 
-	// 4. Parse Conditions
-	for conditionStr != "" {
-		condition, rest, err := this.parseWhereQuery(conditionStr)
-		if err != nil {
-			return nil, err
-		}
-
-		conditionStr = rest
-
-		this.logger.Debug("Added Condition", "field", condition.field.Name, "operator", condition.Operator())
-
-		query.conditions = append(query.conditions, condition)
+	// 4. Parse Conditions.
+	conditions, err := this.parseFirstCondition(conditionStr)
+	if err != nil {
+		return nil, err
 	}
+	for _, condition := range conditions {
+		this.logger.Debug("Added Condition", "field", conditionFieldLogName(condition), "operator", condition.Operator())
+	}
+	query.conditions = conditions
 
-	// 5. Parse Orders
-	for orderStr != "" {
-		order, rest, err := this.parseOrderByQuery(orderStr)
+	// 5. Parse Orders.
+	if orderStr != "" {
+		orders, err := this.parseOrders(orderStr, make(map[string]struct{}))
 		if err != nil {
 			return nil, err
 		}
-
-		orderStr = rest
-
-		this.logger.Debug("Added ordering", "field", order.field.Name, "order", order.order.String())
-
-		query.orders = append(query.orders, order)
+		for _, order := range orders {
+			this.logger.Debug("Added ordering", "field", orderFieldLogName(order), "order", order.order.String())
+		}
+		query.orders = orders
 	}
 
 	if err := query.validate(); err != nil {
@@ -184,6 +465,28 @@ func (this *gormQueryBuilder[T, ID]) Build(function *reflect.StructField) (*gorm
 	return query, nil
 }
 
+func conditionFieldLogName(c *whereQuery) string {
+	parts := make([]string, 0, len(c.relations)+1)
+	for _, r := range c.relations {
+		parts = append(parts, r.pathKey)
+	}
+	if c.field != nil {
+		parts = append(parts, c.field.Name)
+	}
+	return strings.Join(parts, ".")
+}
+
+func orderFieldLogName(o *orderByQuery) string {
+	parts := make([]string, 0, len(o.relations)+1)
+	for _, r := range o.relations {
+		parts = append(parts, r.pathKey)
+	}
+	if o.field != nil {
+		parts = append(parts, o.field.Name)
+	}
+	return strings.Join(parts, ".")
+}
+
 type gormQuery[T any, ID comparable] struct {
 	logger     Logging
 	function   *reflect.StructField
@@ -191,44 +494,57 @@ type gormQuery[T any, ID comparable] struct {
 	orders     []*orderByQuery
 }
 
+func argMatches(actual reflect.Type, exp expectedArg) bool {
+	if exp.stringOnly {
+		return actual == reflect.TypeFor[string]()
+	}
+	if exp.sliceOfType {
+		return actual == reflect.SliceOf(exp.field.FieldType) || actual == reflect.SliceOf(exp.field.IndirectFieldType)
+	}
+	return actual == exp.field.FieldType || actual == exp.field.IndirectFieldType
+}
+
 func (this *gormQuery[T, ID]) validate() Error {
 	entity := reflect.TypeFor[T]()
 
-	// Build a list of types we expect from the function arguments based on parsed clauses
-	var expectedTypes []reflect.Type
+	// Build expected argument checkers from parsed clauses.
+	var expectedArgs []expectedArg
 	for _, cond := range this.conditions {
-		fieldType := cond.field.Type
-		switch cond.operator.Name() {
-		case "ISNULL", "NULL", "ISNOTNULL", "NOTNULL":
-			// 0 arguments
-		case "BETWEEN":
-			expectedTypes = append(expectedTypes, fieldType, fieldType) // 2 arguments
-		case "IN", "NOTIN":
-			expectedTypes = append(expectedTypes, reflect.SliceOf(fieldType))
-		case "LIKE", "NOTLIKE":
-			expectedTypes = append(expectedTypes, reflect.TypeFor[string]())
+		switch cond.operator {
+		case operators.ISNULL, operators.NULL, operators.ISNOTNULL, operators.NOTNULL:
+			// 0 arguments.
+		case operators.BETWEEN:
+			expectedArgs = append(expectedArgs, expectedArg{field: cond.field}, expectedArg{field: cond.field})
+		case operators.IN, operators.NOTIN:
+			expectedArgs = append(expectedArgs, expectedArg{field: cond.field, sliceOfType: true})
+		case operators.LIKE, operators.NOTLIKE:
+			expectedArgs = append(expectedArgs, expectedArg{stringOnly: true})
 		default:
-			expectedTypes = append(expectedTypes, fieldType) // 1 argument
+			expectedArgs = append(expectedArgs, expectedArg{field: cond.field})
 		}
 	}
 
 	numIn := this.function.Type.NumIn()
 
-	// Check if trailing argument is variadic/optional OrmQueryFunc
-	if numIn == len(expectedTypes)+1 &&
+	// Check if trailing argument is variadic/optional OrmQueryFunc.
+	if numIn == len(expectedArgs)+1 &&
 		this.function.Type.IsVariadic() &&
-		this.function.Type.In(len(expectedTypes)).Elem() == reflect.TypeFor[OrmQueryFunc]() {
-		numIn-- // Ignore the trailing OrmQueryFunc for parameter mapping counts
+		this.function.Type.In(len(expectedArgs)).Elem() == reflect.TypeFor[OrmQueryFunc]() {
+		numIn--
 	}
 
-	if len(expectedTypes) != numIn {
-		return NewError("IllegalArgumentError", "Argument count mismatch between function definition and parsed queries")
+	if len(expectedArgs) != numIn {
+		return NewError(illegalArgumentError, "Argument count mismatch between function definition and parsed queries")
 	}
 
-	for i, expected := range expectedTypes {
-		if this.function.Type.In(i) != expected {
-			return NewError("IllegalArgumentError", "Argument type mismatch for condition parameters")
+	for i, exp := range expectedArgs {
+		if !argMatches(this.function.Type.In(i), exp) {
+			return NewError(illegalArgumentError, "Argument type mismatch for condition parameters")
 		}
+	}
+
+	if this.function.Type.NumOut() == 0 {
+		return NewError(illegalArgumentError, "Invalid return type; must be *T, []T, Optional[*T], Stream[T] or *gorm.DB")
 	}
 
 	retType := this.function.Type.Out(0)
@@ -239,7 +555,7 @@ func (this *gormQuery[T, ID]) validate() Error {
 	streamTType := reflect.TypeFor[Stream[T]]()
 
 	if retType != ptrTType && retType != sliceTType && retType != optionalTType && retType != gormType && retType != streamTType {
-		return NewError("IllegalArgumentError", "Invalid return type; must be *T, []T, Optional[*T], Stream[T] or *gorm.DB")
+		return NewError(illegalArgumentError, "Invalid return type; must be *T, []T, Optional[*T], Stream[T] or *gorm.DB")
 	}
 
 	this.logger.Info("Created repository function", "entity", entity, "function", this.function.Name)
@@ -252,6 +568,7 @@ func (this *gormQuery[T, ID]) Query(txProvider func() GormTransactional) func(in
 	multi := output.Kind() == reflect.Slice
 	optional := output == reflect.TypeFor[Optional[*T]]()
 	stream := output == reflect.TypeFor[Stream[T]]()
+	appendPK := one || optional
 
 	var hasError bool
 	if this.function.Type.NumOut() > 1 && this.function.Type.Out(1) == reflect.TypeFor[Error]() {
@@ -262,34 +579,73 @@ func (this *gormQuery[T, ID]) Query(txProvider func() GormTransactional) func(in
 		tx := txProvider()
 		var model T
 		db := tx.Get().Model(&model)
-		if one || optional {
+		if appendPK {
 			db = db.Limit(1)
 		}
-		queries := []OrmQueryFunc{}
+
+		bound := make([]boundCondition, 0, len(this.conditions))
 		index := 0
 		for _, condition := range this.conditions {
-			args := []any{}
+			args := make([]any, 0, condition.NumArgs())
 			for i := index; i < index+condition.NumArgs(); i++ {
 				args = append(args, in[i].Interface())
 			}
 			this.logger.Trace("Adding condition", "type", condition, "args", args)
-			queries = append(queries, condition.Query(args...))
+			bound = append(bound, boundCondition{cond: condition, args: args})
 			index += condition.NumArgs()
 		}
-		for _, order := range this.orders {
-			queries = append(queries, order.Query())
-		}
 
+		var variadic []OrmQueryFunc
 		if this.function.Type.NumIn() == index+1 && this.function.Type.IsVariadic() {
 			if this.function.Type.In(index).Elem() == reflect.TypeFor[OrmQueryFunc]() {
 				if q, ok := in[index].Interface().([]OrmQueryFunc); ok {
 					this.logger.Trace("Function is Variadic", "function", this.function.Type)
-					queries = append(queries, q...)
+					variadic = q
 				}
 			}
 		}
 
-		db = db.Scopes(queries...)
+		db = db.Scopes(func(txDB *gorm.DB) *gorm.DB {
+			txDB = txDB.Where(&whereExpr{bound: bound})
+			if len(this.orders) == 0 && !appendPK {
+				for _, q := range variadic {
+					txDB = q(txDB)
+				}
+				if alias := effectiveParentTable(txDB.Statement); alias != clause.CurrentTable {
+					txDB.Statement.Table = alias
+				}
+				return txDB
+			}
+
+			var existingOrder clause.Expression
+			if c, ok := txDB.Statement.Clauses[orderByClauseName]; ok {
+				existingOrder = c.Expression
+				delete(txDB.Statement.Clauses, orderByClauseName)
+			}
+
+			var variadicOrder clause.Expression
+			if len(variadic) > 0 {
+				for _, q := range variadic {
+					txDB = q(txDB)
+				}
+				if c, ok := txDB.Statement.Clauses[orderByClauseName]; ok {
+					variadicOrder = c.Expression
+					delete(txDB.Statement.Clauses, orderByClauseName)
+				}
+			}
+
+			if alias := effectiveParentTable(txDB.Statement); alias != clause.CurrentTable {
+				txDB.Statement.Table = alias
+			}
+
+			// Install a ClauseBuilder on ORDER BY so later .Scopes(...) calling Order, Table, or
+			// Unscoped all merge cleanly and relation orders render from the final statement.
+			txDB.Statement.Clauses[orderByClauseName] = clause.Clause{
+				Name:    orderByClauseName,
+				Builder: buildOrderByClauseBuilder(existingOrder, variadicOrder, this.orders, appendPK),
+			}
+			return txDB
+		})
 
 		if output == reflect.TypeFor[*gorm.DB]() {
 			return []reflect.Value{reflect.ValueOf(db)}
@@ -310,7 +666,7 @@ func (this *gormQuery[T, ID]) Query(txProvider func() GormTransactional) func(in
 			ret = append(ret, reflect.ValueOf(s))
 		default:
 			var t T
-			res = db.First(&t)
+			res = db.Take(&t)
 
 			switch {
 			case optional:

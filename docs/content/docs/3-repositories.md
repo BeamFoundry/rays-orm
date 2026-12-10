@@ -63,6 +63,27 @@ and an optional direction (`Asc` or `Desc`, defaulting to `Asc`). Multiple sorti
 | `In` | `IN (...)` | 1 (Slice of Field Type) | `findByRoleIn([]string)` |
 | `NotIn` | `NOT IN (...)` | 1 (Slice of Field Type) | `findByStatusNotIn([]int)` |
 
+### Filtering & Ordering on Relationships
+
+Rays ORM uses GORM's schema parser (`schema.Parse`) to automatically discover embedded fields (including `gorm.Model` and `gorm:"embedded;embeddedPrefix:..."`), custom `gorm:"column:..."` tags, `NamingStrategy` rules, and mapped relationships (`HasOne`, `BelongsTo`, `HasMany`, `Many2Many`, polymorphic, and self-referencing).
+
+You can traverse relationship fields directly in method names (including multi-level paths):
+
+* **1-to-1 (`HasOne` / `BelongsTo`):** `findAnyByAddressZipCode(string)`, `findAnyByCompanyName(string)`
+* **1-to-many (`HasMany`) & `Many2Many`:** `findAnyByAddressesZipCode(string)`, `findAnyByAddressesZipCodeIn([]string)`, `findAnyByTagsNameIn([]string)`
+* **Multi-level nested paths:** `findAnyByOrdersStatusAndOrdersItemsSku(string, string)`
+* **Relation existence checks:** `findAnyByAddressIsNull()` (`NOT EXISTS`), `findAnyByAddressesIsNotNull()` (`EXISTS`)
+* **1-to-1 `OrderBy`:** `findAllByNameLikeOrderByAddressZipCodeAsc(string)` (uses a correlated scalar subquery with `LIMIT 1` — and a deterministic primary-key tie-breaker when the related model defines a primary key — so parent rows are never duplicated even without a unique foreign-key constraint; ordering by to-many relationships is rejected at startup)
+
+#### `And` vs `Or` Semantics (Spring Data JPA Style)
+
+Relationship filters are compiled into correlated `EXISTS` subqueries grouped in Disjunctive Normal Form (`OR` of `AND` branches), which **never duplicates parent rows** within a result. When paginating across requests with `Paginate`, always pair it with a stable unique sort key (such as `OrderByIDAsc` or `OrderByAsc("id")`) since SQL engines do not guarantee row order without `ORDER BY`:
+
+* **`And` on the same relation** (`findAnyByAddressesCityAndAddressesZipCode`) targets the **same child record**.
+* **`Or` across conditions** (`findAnyByAddressesCityOrAddressesZipCode`) can match the **same or another child record** (parents with zero addresses still do not match when every `Or` branch requires an address). When mixing a parent condition with a relation (`findAnyByNameOrAddressesZipCode`), parents with zero related records are still included whenever the parent-side condition matches.
+* **Soft deletes** on related models and custom `SetupJoinTable` join models (`gorm.DeletedAt`) are respected automatically unless `WithUnscoped()` (or `.Unscoped()`) is applied.
+* **Filtering only:** relationship conditions filter parent rows without auto-preloading; pass `WithPreload("Addresses")` via `...OrmQueryFunc` when you also want associations hydrated.
+
 ### Security: SQL Injection Prevention
 
 It is crucial to note that Rays ORM does **not** concatenate raw strings to build queries. Under the framework hood, your method
