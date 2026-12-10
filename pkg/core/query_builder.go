@@ -26,7 +26,6 @@ const (
 	orderByKeyword       = "OrderBy"
 	dirAsc               = "Asc"
 	dirDesc              = "Desc"
-	selectClauseName     = "SELECT"
 	orderByClauseName    = "ORDER BY"
 )
 
@@ -704,13 +703,8 @@ func (this *gormQuery[T, ID]) Query(txProvider func() GormTransactional) func(in
 		}
 
 		db = db.Scopes(func(txDB *gorm.DB) *gorm.DB {
+			txDB = installSelectAliasSync(txDB)
 			txDB = txDB.Where(&whereExpr{bound: bound})
-			// Install a SELECT ClauseBuilder so FROM alias syncing runs after all scope waves
-			// (including scopes enqueued by other scopes) have drained and before SELECT/FROM/WHERE build.
-			selClause := txDB.Statement.Clauses[selectClauseName]
-			selClause.Name = selectClauseName
-			selClause.Builder = buildSelectClauseBuilder(selClause.Builder)
-			txDB.Statement.Clauses[selectClauseName] = selClause
 
 			if len(this.orders) == 0 && !appendPK {
 				for _, q := range variadic {

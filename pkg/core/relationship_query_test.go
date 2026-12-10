@@ -543,11 +543,88 @@ type PartialSchemaEntity struct {
 type PartialSchemaEntityRepository struct {
 	OrmRepository[PartialSchemaEntity, uint]
 
-	findByName                       func(string) *PartialSchemaEntity
-	findByChildName                  func(string) *PartialSchemaEntity
-	findAnyByChildrenName            func(string) []PartialSchemaEntity
-	findAnyByLabelsName              func(string) []PartialSchemaEntity
-	findBadByNameOrderByChildrenName func(string) []PartialSchemaEntity
+	findByName                           func(string) *PartialSchemaEntity
+	findByChildName                      func(string) *PartialSchemaEntity
+	findWithErrorByChildName             func(string) (*PartialSchemaEntity, Error)
+	findAllByNameLikeOrderByChildNameAsc func(string) ([]PartialSchemaEntity, Error)
+	findAnyByChildrenName                func(string) []PartialSchemaEntity
+	findAnyByLabelsName                  func(string) []PartialSchemaEntity
+	findBadByNameOrderByChildrenName     func(string) []PartialSchemaEntity
+}
+
+type CompositePKItem struct {
+	Code     string `gorm:"primaryKey"`
+	Name     string
+	TenantID uint `gorm:"primaryKey"`
+}
+
+type CompositePKItemRepository struct {
+	OrmRepository[CompositePKItem, uint]
+
+	findByName func(string) *CompositePKItem
+}
+
+type ChildStatus struct {
+	ChildCode string `gorm:"primaryKey"`
+	Active    bool
+}
+
+// JoinAndPKClause adds a clause.From JOIN against child_statuses AND filters using clause.PrimaryColumn.
+type JoinAndPKTag uint
+
+type joinAndPKClause struct{}
+
+func (joinAndPKClause) Name() string               { return "" }
+func (joinAndPKClause) Build(clause.Builder)       {}
+func (joinAndPKClause) MergeClause(*clause.Clause) {}
+
+func (joinAndPKClause) ModifyStatement(stmt *gorm.Statement) {
+	if stmt.Unscoped {
+		return
+	}
+	stmt.AddClause(clause.From{
+		Joins: []clause.Join{{
+			Type:  clause.InnerJoin,
+			Table: clause.Table{Name: "child_statuses", Alias: "cs"},
+			ON: clause.Where{Exprs: []clause.Expression{
+				clause.Eq{
+					Column: clause.Column{Table: "cs", Name: "child_code"},
+					Value:  clause.PrimaryColumn,
+				},
+			}},
+		}},
+	})
+	stmt.AddClause(clause.Where{Exprs: []clause.Expression{
+		clause.Eq{Column: clause.Column{Table: "cs", Name: "active"}, Value: true},
+		clause.Neq{Column: clause.PrimaryColumn, Value: "EXCLUDED"},
+	}})
+}
+
+func (JoinAndPKTag) QueryClauses(*schema.Field) []clause.Interface {
+	return []clause.Interface{joinAndPKClause{}}
+}
+
+//nolint:govet // Test entity
+type CustomPKChild struct {
+	Code           string `gorm:"primaryKey"`
+	CustomPKParent uint
+	Label          string
+	Filter         JoinAndPKTag
+}
+
+//nolint:govet // Test entity
+type CustomPKParent struct {
+	ID       uint
+	Name     string
+	Child    CustomPKChild   `gorm:"foreignKey:CustomPKParent"`
+	Children []CustomPKChild `gorm:"foreignKey:CustomPKParent"`
+}
+
+type CustomPKParentRepository struct {
+	OrmRepository[CustomPKParent, uint]
+
+	findAnyByChildrenIsNotNull            func(...OrmQueryFunc) []CustomPKParent
+	findAllByNameLikeOrderByChildLabelAsc func(string) []CustomPKParent
 }
 
 func ptrStr(s string) *string {
@@ -994,7 +1071,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			Expect(relOrderFromAlias).To(HaveLen(4))
 			Expect(relOrderFromAlias[0].Name).To(Equal("Carol"))
 
-			// Quoted alias containing spaces
+			// Quoted alias containing spaces and multi-part quoted qualified table name ("main"."customers" "u")
 			spacedFilter := customerRepo.findAnyByAddressZipCode("75001", WithTable(`customers AS "customer rows"`))
 			Expect(spacedFilter).To(HaveLen(1))
 			Expect(spacedFilter[0].Name).To(Equal("Alice"))
@@ -1002,6 +1079,14 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			spacedOrder := customerRepo.findAllByNameLikeOrderByNameAsc("%", WithTable(`customers AS "customer rows"`))
 			Expect(spacedOrder).To(HaveLen(4))
 			Expect(spacedOrder[0].Name).To(Equal("Alice"))
+
+			qualifiedQuoted := customerRepo.findAnyByAddressZipCode("75001", WithTable(`"main"."customers" "u"`))
+			Expect(qualifiedQuoted).To(HaveLen(1))
+			Expect(qualifiedQuoted[0].Name).To(Equal("Alice"))
+
+			qualifiedQuotedOrder := customerRepo.findAllByNameLikeOrderByNameAsc("%", WithTable(`"main"."customers" "u"`))
+			Expect(qualifiedQuotedOrder).To(HaveLen(4))
+			Expect(qualifiedQuotedOrder[0].Name).To(Equal("Alice"))
 
 			// Later .Scopes(...) calling Table("customers AS u") or Unscoped() must apply to final relation OrderBy SQL
 			var laterTable []Customer
@@ -1404,7 +1489,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			Expect(ordered[1].Name).To(Equal("CrossBorder"))
 		})
 
-		It("memoizes failed suffixes for overlapping field prefixes without exponential backtracking", func() {
+		It("rejects invalid overlapping field and relationship suffixes", func() {
 			GetContainer().Reset()
 
 			ovDB := openManagedSQLiteDB(nil)
@@ -1489,6 +1574,61 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 				Take(&callerPredDest).Statement
 			Expect(dryStmt.SQL.String()).To(ContainSubstring("`customers`.`id` = ?"))
 			Expect(dryStmt.SQL.String()).To(ContainSubstring("`u`.`id` = ?"))
+
+			// Caller-supplied SELECT qualifier (customers.name) must remain unchanged, while GORM Omits projection rewrites to alias "u".
+			var callerSelRows []Customer
+			callerSelStmt := repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Session(&gorm.Session{DryRun: true}).
+				Clauses(clause.Select{Columns: []clause.Column{{Table: "customers", Name: "name"}}}).
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+				}).
+				Find(&callerSelRows).Statement
+			Expect(callerSelStmt.SQL.String()).To(ContainSubstring("SELECT `customers`.`name`"))
+
+			omitRows := repo.findAllByNameLikeOrderByAddressZipCodeDesc("%",
+				WithOmit("nickname"),
+				func(d *gorm.DB) *gorm.DB {
+					return d.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+				},
+			)
+			Expect(omitRows).To(HaveLen(2))
+
+			// Configured ClauseBuilders["SELECT"] on the DB must still be invoked while alias sync updates QueryFields & SoftDelete!
+			customSelectInvoked := false
+			cbDB := openManagedSQLiteDB(&gorm.Config{
+				QueryFields: true,
+				ClauseBuilders: map[string]clause.ClauseBuilder{
+					"SELECT": func(c clause.Clause, builder clause.Builder) {
+						customSelectInvoked = true
+						c.Build(builder)
+					},
+				},
+			})
+			Expect(cbDB.AutoMigrate(&Country{}, &Company{}, &Customer{}, &PrimaryAddress{}, &Address{}, &Order{}, &OrderItem{}, &Tag{}, &Note{})).NotTo(HaveOccurred())
+			Expect(cbDB.Create(&Customer{Name: "Live", Code: "L1", Address: PrimaryAddress{City: "Paris", ZipCode: "75001"}}).Error).NotTo(HaveOccurred())
+			cbDel := Customer{Name: "Gone", Code: "G1", Address: PrimaryAddress{City: "Paris", ZipCode: "99999"}}
+			Expect(cbDB.Create(&cbDel).Error).NotTo(HaveOccurred())
+			Expect(cbDB.Delete(&cbDel).Error).NotTo(HaveOccurred())
+
+			GetContainer().Reset()
+			cbRepo := &CustomerRepository{}
+			AddBeamFor(cbDB)
+			AddBeamFor(cbRepo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			var cbRows []Customer
+			Expect(cbRepo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Scopes(func(d2 *gorm.DB) *gorm.DB {
+						return d2.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+					})
+				}).
+				Find(&cbRows).Error).NotTo(HaveOccurred())
+			Expect(customSelectInvoked).To(BeTrue())
+			Expect(cbRows).To(HaveLen(1))
+			Expect(cbRows[0].Name).To(Equal("Live"))
 
 			// TableExpr with bound variables + clause.From{Name: clause.CurrentTable, Alias: "u"} must preserve TableExpr and vars!
 			var rowsSubquery []Customer
@@ -1622,6 +1762,86 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			Expect(repo.findAnyByChildrenName("Kid")).To(HaveLen(1))
 			Expect(repo.findAnyByLabelsName("lbl1")).To(HaveLen(1))
 			Expect(repo.findBadByNameOrderByChildrenName).To(BeNil())
+
+			// Executing unresolved fallback relation against a default-namer DB must return a build error, not invalid SQL.
+			GetContainer().Reset()
+			defaultNamerDB := openManagedSQLiteDB(nil)
+			unresolvedRepo := &PartialSchemaEntityRepository{}
+			AddBeamFor(defaultNamerDB)
+			AddBeamFor(unresolvedRepo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			_, relErr := unresolvedRepo.findWithErrorByChildName("Kid")
+			Expect(relErr).To(HaveOccurred())
+			_, ordErr := unresolvedRepo.findAllByNameLikeOrderByChildNameAsc("%")
+			Expect(ordErr).To(HaveOccurred())
+		})
+
+		It("preserves clause.From JOINs and resolves child clause.PrimaryColumn in relationship QueryClauses", func() {
+			GetContainer().Reset()
+
+			joinDB := openManagedSQLiteDB(nil)
+			Expect(joinDB.AutoMigrate(&ChildStatus{}, &CustomPKParent{}, &CustomPKChild{})).NotTo(HaveOccurred())
+
+			repo := &CustomPKParentRepository{}
+			AddBeamFor(joinDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "C-OK", Active: true}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "C-INACTIVE", Active: false}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "EXCLUDED", Active: true}).Error).NotTo(HaveOccurred())
+
+			Expect(joinDB.Create(&CustomPKParent{
+				Name:     "Matched",
+				Children: []CustomPKChild{{Code: "C-OK", Label: "B"}},
+			}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&CustomPKParent{
+				Name:     "InactiveChild",
+				Children: []CustomPKChild{{Code: "C-INACTIVE", Label: "A"}},
+			}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&CustomPKParent{
+				Name:     "ExcludedByPK",
+				Children: []CustomPKChild{{Code: "EXCLUDED", Label: "A"}},
+			}).Error).NotTo(HaveOccurred())
+
+			// Only "Matched" passes BOTH the child_statuses JOIN (active=true) AND child PrimaryColumn <> "EXCLUDED".
+			res := repo.findAnyByChildrenIsNotNull()
+			Expect(res).To(HaveLen(1))
+			Expect(res[0].Name).To(Equal("Matched"))
+
+			// Unscoped includes all 3 parents.
+			Expect(repo.findAnyByChildrenIsNotNull(WithUnscoped())).To(HaveLen(3))
+
+			// 1-to-1 OrderBy subquery also preserves the child_statuses JOIN and resolves child PrimaryColumn.
+			ordered := repo.findAllByNameLikeOrderByChildLabelAsc("%")
+			Expect(ordered).To(HaveLen(3))
+			Expect(ordered[2].Name).To(Equal("Matched"))
+		})
+
+		It("emits all composite primary-key columns in schema order as single-row tie-breakers", func() {
+			GetContainer().Reset()
+
+			compDB := openManagedSQLiteDB(nil)
+			Expect(compDB.AutoMigrate(&CompositePKItem{})).NotTo(HaveOccurred())
+
+			repo := &CompositePKItemRepository{}
+			AddBeamFor(compDB)
+			AddBeamFor(repo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			// Same Name, same TenantID, different Code -> composite PK (Code, TenantID) order deterministically picks "A".
+			Expect(compDB.Create(&CompositePKItem{TenantID: 1, Code: "B", Name: "dup"}).Error).NotTo(HaveOccurred())
+			Expect(compDB.Create(&CompositePKItem{TenantID: 1, Code: "A", Name: "dup"}).Error).NotTo(HaveOccurred())
+			Expect(compDB.Create(&CompositePKItem{TenantID: 2, Code: "A", Name: "dup"}).Error).NotTo(HaveOccurred())
+
+			found := repo.findByName("dup")
+			Expect(found).NotTo(BeNil())
+			Expect(found.Code).To(Equal("A"))
+			Expect(found.TenantID).To(Equal(uint(1)))
 		})
 	})
 })

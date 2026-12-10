@@ -104,9 +104,17 @@ func (sqlServerStubDialector) Name() string {
 
 type nonWhereQueryClause struct{}
 
-func (nonWhereQueryClause) Name() string               { return "CUSTOM" }
-func (nonWhereQueryClause) Build(clause.Builder)       {}
-func (nonWhereQueryClause) MergeClause(*clause.Clause) {}
+func (nonWhereQueryClause) Name() string         { return "HAVING" }
+func (nonWhereQueryClause) Build(clause.Builder) {}
+func (nonWhereQueryClause) MergeClause(c *clause.Clause) {
+	c.Expression = clause.Expr{SQL: "COUNT(*) > 0"}
+}
+
+type markerOnlyClause struct{}
+
+func (markerOnlyClause) Name() string               { return "marker_only" }
+func (markerOnlyClause) Build(clause.Builder)       {}
+func (markerOnlyClause) MergeClause(*clause.Clause) {}
 
 type badWhereExprClause struct{}
 
@@ -162,7 +170,7 @@ func TestInternalEdgeCases(t *testing.T) {
 		t.Fatalf("expected SQL Server TOP 1 syntax, got %q", sql)
 	}
 
-	// 2. compositeOrderExpr direct column branch (both ASC and DESC).
+	// 2. compositeOrderExpr direct column branch (both DESC and fallback PK when rootSchema is nil).
 	stmtDirect := &gorm.Statement{DB: db, ConnPool: db.ConnPool, Table: "parents", Schema: qb.schema}
 	comp := &compositeOrderExpr{
 		parsed: []*orderByQuery{
@@ -173,12 +181,20 @@ func TestInternalEdgeCases(t *testing.T) {
 	if !strings.Contains(stmtDirect.SQL.String(), "DESC") {
 		t.Fatalf("expected DESC in direct compositeOrderExpr, got %q", stmtDirect.SQL.String())
 	}
+	stmtNoSchema := &gorm.Statement{DB: db, ConnPool: db.ConnPool, Table: "parents"}
+	(&compositeOrderExpr{appendPK: true}).Build(stmtNoSchema)
 
-	// 3. extractReorderedClause non-OrderBy branch + tableAliasBuilder WriteQuoted & AddVar rewrites.
+	// 3. extractReorderedClause non-OrderBy branch + tableAliasBuilder WriteQuoted & AddVar rewrites (including PrimaryColumn without PK).
 	if _, ok := extractReorderedClause(clause.Expr{SQL: "x"}); ok {
 		t.Fatal("expected false for non-OrderBy expression")
 	}
-	tab := &tableAliasBuilder{Builder: stmtDirect, tableAlias: "a"}
+	noPKSchema := &schema.Schema{DBNames: []string{"first_col"}}
+	tabNoPK := &tableAliasBuilder{Builder: stmtDirect, childSchema: noPKSchema, tableAlias: "a"}
+	tabNoPK.WriteQuoted(clause.PrimaryColumn)
+	if !strings.Contains(stmtDirect.SQL.String(), "`a`.`first_col`") {
+		t.Fatalf("expected PrimaryColumn fallback to first DBName, got %q", stmtDirect.SQL.String())
+	}
+	tab := &tableAliasBuilder{Builder: stmtDirect, childSchema: rel.FieldSchema, tableAlias: "a"}
 	tab.WriteQuoted(clause.Table{Name: clause.CurrentTable})
 	tab.WriteQuoted(clause.Table{Name: "parents"})
 	tab.AddVar(stmtDirect,
@@ -195,14 +211,30 @@ func TestInternalEdgeCases(t *testing.T) {
 		t.Fatalf("expected clause.Interface dispatch preserving WHERE prefix, got %q", stmtDirect.SQL.String())
 	}
 	ac := &aliasedClause{
-		iface:      clause.Where{Exprs: []clause.Expression{clause.Eq{Column: clause.Column{Table: clause.CurrentTable, Name: "y"}, Value: 2}}},
-		tableAlias: "a",
+		iface:       clause.Where{Exprs: []clause.Expression{clause.Eq{Column: clause.Column{Table: clause.CurrentTable, Name: "y"}, Value: 2}}},
+		childSchema: rel.FieldSchema,
+		tableAlias:  "a",
 	}
 	ac.Build(stmtDirect)
 
-	// 4. syncParentTableAlias nil stmt, empty Table with existing Schema, TableExpr with/without alias, and explicit table without alias.
+	// 4. syncParentTableAlias & expectedGormSelectDBNames edge cases.
 	if _, a := syncParentTableAlias(nil); a != "" {
 		t.Fatalf("expected empty alias for nil stmt, got %q", a)
+	}
+	if _, ok := expectedGormSelectDBNames(&gorm.Statement{Selects: []string{"name"}}); ok {
+		t.Fatal("expected false when Selects is non-empty")
+	}
+	if _, ok := expectedGormSelectDBNames(&gorm.Statement{Schema: qb.schema}); ok {
+		t.Fatal("expected false when no QueryFields, Omits, or Joins")
+	}
+	if names, ok := expectedGormSelectDBNames(&gorm.Statement{
+		Schema:  qb.schema,
+		Clauses: map[string]clause.Clause{"FROM": {Expression: clause.From{Joins: []clause.Join{{Table: clause.Table{Name: "other"}}}}}},
+	}); !ok || len(names) == 0 {
+		t.Fatalf("expected DBNames when FROM has Joins, got %v ok=%v", names, ok)
+	}
+	if isGormGeneratedSelect(&gorm.Statement{DB: &gorm.DB{Config: &gorm.Config{QueryFields: true}}, Schema: qb.schema}, clause.Select{Columns: []clause.Column{{Table: "other", Name: "id"}, {Table: "other", Name: "name"}}}, "parents") {
+		t.Fatal("expected false when select column table mismatches prevTable")
 	}
 	p := parent{}
 	syncDB := db.Session(&gorm.Session{NewDB: true}).Model(&p).
@@ -252,13 +284,72 @@ func TestInternalEdgeCases(t *testing.T) {
 		}}}},
 	}, "parents", "u")
 
-	// 6. schemaQueryClauseExprs non-WHERE and non-clause.Where guards.
-	sNoWhere := &schema.Schema{QueryClauses: []clause.Interface{nonWhereQueryClause{}}}
-	if exprs := schemaQueryClauseExprs(context.Background(), db, sNoWhere, "a"); exprs != nil {
-		t.Fatalf("expected nil for non-WHERE clause, got %v", exprs)
+	// 6. extractChildQueryClauses: unsupported clause error (both child and Many2Many join table) + marker-only + non-clause.Where.
+	sUnsupported := &schema.Schema{QueryClauses: []clause.Interface{nonWhereQueryClause{}}}
+	if _, clauseErr := extractChildQueryClauses(context.Background(), db, sUnsupported, "a"); clauseErr == nil {
+		t.Fatal("expected error for unsupported HAVING clause")
+	}
+	sMarker := &schema.Schema{QueryClauses: []clause.Interface{markerOnlyClause{}}}
+	if res, clauseErr := extractChildQueryClauses(context.Background(), db, sMarker, "a"); clauseErr != nil || len(res.where) != 0 || len(res.joins) != 0 {
+		t.Fatalf("expected empty result for marker-only clause, got %+v err=%v", res, clauseErr)
 	}
 	sBadWhere := &schema.Schema{QueryClauses: []clause.Interface{badWhereExprClause{}}}
-	if exprs := schemaQueryClauseExprs(context.Background(), db, sBadWhere, "a"); exprs != nil {
-		t.Fatalf("expected nil for non-clause.Where expression, got %v", exprs)
+	if res, clauseErr := extractChildQueryClauses(context.Background(), db, sBadWhere, "a"); clauseErr != nil || len(res.where) != 0 {
+		t.Fatalf("expected empty result for non-clause.Where expression, got %+v err=%v", res, clauseErr)
+	}
+
+	// Verify existsExpr and buildOrderSubquery surface unsupported QueryClause errors via builder.AddError.
+	errStmt := &gorm.Statement{DB: db.Session(&gorm.Session{NewDB: true}), ConnPool: db.ConnPool, Context: context.Background(), Table: "parents", Schema: qb.schema}
+	badRel := &schema.Relationship{
+		Name:        "BadChild",
+		Type:        schema.HasOne,
+		FieldSchema: sUnsupported,
+		References:  rel.References,
+	}
+	(&existsExpr{rel: badRel, parentTable: "parents", alias: "_rel_1"}).Build(errStmt)
+	if errStmt.Error == nil {
+		t.Fatal("expected existsExpr to record unsupported child QueryClause error")
+	}
+
+	errJTStmt := &gorm.Statement{DB: db.Session(&gorm.Session{NewDB: true}), ConnPool: db.ConnPool, Context: context.Background(), Table: "parents", Schema: qb.schema}
+	badM2MRel := &schema.Relationship{
+		Name:        "BadM2M",
+		Type:        schema.Many2Many,
+		FieldSchema: rel.FieldSchema,
+		JoinTable:   sUnsupported,
+		References:  rel.References,
+	}
+	(&existsExpr{rel: badM2MRel, parentTable: "parents", alias: "_rel_1", joinAlias: "_rel_2"}).Build(errJTStmt)
+	if errJTStmt.Error == nil {
+		t.Fatal("expected existsExpr to record unsupported join-table QueryClause error")
+	}
+
+	errOrdStmt := &gorm.Statement{DB: db.Session(&gorm.Session{NewDB: true}), ConnPool: db.ConnPool, Context: context.Background(), Table: "parents", Schema: qb.schema}
+	badOrd := &orderByQuery{
+		field:     childNameField,
+		relations: []relationStep{{rel: badRel, relName: "BadChild", pathKey: "BadChild"}},
+		order:     orderSortings.ASC,
+	}
+	buildOrderSubquery(errOrdStmt, badOrd, newQueryBuildCtx("_ord_", errOrdStmt))
+	if errOrdStmt.Error == nil {
+		t.Fatal("expected buildOrderSubquery to record unsupported child QueryClause error")
+	}
+
+	// Verify existsExpr and buildOrderSubquery error when a placeholder relation lacks correlation metadata (References == nil).
+	placeholderRel := &schema.Relationship{Name: "Unresolved", Type: schema.HasOne, FieldSchema: rel.FieldSchema}
+	errUnresExists := &gorm.Statement{DB: db.Session(&gorm.Session{NewDB: true}), ConnPool: db.ConnPool, Context: context.Background(), Table: "parents", Schema: qb.schema}
+	(&existsExpr{rel: placeholderRel, parentTable: "parents", alias: "_rel_1"}).Build(errUnresExists)
+	if errUnresExists.Error == nil {
+		t.Fatal("expected existsExpr to error when relation References are empty")
+	}
+	errUnresOrd := &gorm.Statement{DB: db.Session(&gorm.Session{NewDB: true}), ConnPool: db.ConnPool, Context: context.Background(), Table: "parents", Schema: qb.schema}
+	unresOrd := &orderByQuery{
+		field:     childNameField,
+		relations: []relationStep{{rel: placeholderRel, relName: "Unresolved", pathKey: "Unresolved"}},
+		order:     orderSortings.ASC,
+	}
+	buildOrderSubquery(errUnresOrd, unresOrd, newQueryBuildCtx("_ord_", errUnresOrd))
+	if errUnresOrd.Error == nil {
+		t.Fatal("expected buildOrderSubquery to error when relation References are empty")
 	}
 }
