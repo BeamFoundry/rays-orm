@@ -116,12 +116,20 @@ func (markerOnlyClause) Name() string               { return "marker_only" }
 func (markerOnlyClause) Build(clause.Builder)       {}
 func (markerOnlyClause) MergeClause(*clause.Clause) {}
 
-type badWhereExprClause struct{}
+type rawWhereExprClause struct{}
 
-func (badWhereExprClause) Name() string         { return "WHERE" }
-func (badWhereExprClause) Build(clause.Builder) {}
-func (badWhereExprClause) MergeClause(c *clause.Clause) {
+func (rawWhereExprClause) Name() string         { return "WHERE" }
+func (rawWhereExprClause) Build(clause.Builder) {}
+func (rawWhereExprClause) MergeClause(c *clause.Clause) {
 	c.Expression = clause.Expr{SQL: "1=1"}
+}
+
+type unsupportedWhereClause struct{}
+
+func (unsupportedWhereClause) Name() string         { return "WHERE" }
+func (unsupportedWhereClause) Build(clause.Builder) {}
+func (unsupportedWhereClause) MergeClause(c *clause.Clause) {
+	c.Expression = clause.OrderBy{}
 }
 
 func TestInternalEdgeCases(t *testing.T) {
@@ -130,8 +138,14 @@ func TestInternalEdgeCases(t *testing.T) {
 		t.Fatalf("expected CurrentTable for nil stmt, got %q", got)
 	}
 
+	type leaf struct {
+		Label   string
+		ID      uint
+		ChildID uint
+	}
 	type child struct {
 		Name     string
+		Leaf     leaf
 		ID       uint
 		ParentID uint
 	}
@@ -217,26 +231,57 @@ func TestInternalEdgeCases(t *testing.T) {
 	}
 	ac.Build(stmtDirect)
 
-	// 4. syncParentTableAlias & expectedGormSelectDBNames edge cases.
+	// 4. syncParentTableAlias, expectedGormParentSelectDBNames, expectedGormJoinSelectCols & gormGeneratedParentSelectCount edge cases.
 	if _, a := syncParentTableAlias(nil); a != "" {
 		t.Fatalf("expected empty alias for nil stmt, got %q", a)
 	}
-	if _, ok := expectedGormSelectDBNames(&gorm.Statement{Selects: []string{"name"}}); ok {
+	if _, ok := expectedGormParentSelectDBNames(&gorm.Statement{Selects: []string{"name"}}); ok {
 		t.Fatal("expected false when Selects is non-empty")
 	}
-	if _, ok := expectedGormSelectDBNames(&gorm.Statement{Schema: qb.schema}); ok {
+	if _, ok := expectedGormParentSelectDBNames(&gorm.Statement{Schema: qb.schema}); ok {
 		t.Fatal("expected false when no QueryFields, Omits, or Joins")
 	}
-	if names, ok := expectedGormSelectDBNames(&gorm.Statement{
+	if names, ok := expectedGormParentSelectDBNames(&gorm.Statement{
 		Schema:  qb.schema,
 		Clauses: map[string]clause.Clause{"FROM": {Expression: clause.From{Joins: []clause.Join{{Table: clause.Table{Name: "other"}}}}}},
 	}); !ok || len(names) == 0 {
 		t.Fatalf("expected DBNames when FROM has Joins, got %v ok=%v", names, ok)
 	}
-	if isGormGeneratedSelect(&gorm.Statement{DB: &gorm.DB{Config: &gorm.Config{QueryFields: true}}, Schema: qb.schema}, clause.Select{Columns: []clause.Column{{Table: "other", Name: "id"}, {Table: "other", Name: "name"}}}, "parents") {
+	p := parent{}
+	if _, ok := gormGeneratedParentSelectCount(
+		&gorm.Statement{
+			DB:           db.Session(&gorm.Session{QueryFields: true}),
+			Schema:       qb.schema,
+			Dest:         &p,
+			ReflectValue: reflect.ValueOf(&p).Elem(),
+		},
+		clause.Select{Columns: []clause.Column{{Table: "other", Name: "id"}, {Table: "other", Name: "name"}}},
+		"parents",
+	); ok {
 		t.Fatal("expected false when select column table mismatches prevTable")
 	}
-	p := parent{}
+
+	// Verify nested join metadata, custom join alias, raw/unknown joins, and association column mismatch checks.
+	joinDB := db.Session(&gorm.Session{NewDB: true}).Model(&p).
+		Joins("Child").
+		Joins("Child.Leaf").
+		Joins("CROSS JOIN extra").
+		Joins("Unknown.Relation")
+	joinDB.Statement.Schema = qb.schema
+	joinDB.Statement.Joins[1].Alias = "custom_leaf"
+	assocCols := expectedGormJoinSelectCols(joinDB.Statement)
+	if len(assocCols) == 0 {
+		t.Fatal("expected association select columns for Child and Child.Leaf joins")
+	}
+	badAssocSel := clause.Select{Columns: make([]clause.Column, 0, len(qb.schema.DBNames)+len(assocCols))}
+	for _, dbName := range qb.schema.DBNames {
+		badAssocSel.Columns = append(badAssocSel.Columns, clause.Column{Table: "parents", Name: dbName})
+	}
+	badAssocSel.Columns = append(badAssocSel.Columns, assocCols...)
+	badAssocSel.Columns[len(badAssocSel.Columns)-1].Alias = "tampered"
+	if _, ok := gormGeneratedParentSelectCount(joinDB.Statement, badAssocSel, "parents"); ok {
+		t.Fatal("expected false when association column alias mismatches expected join metadata")
+	}
 	syncDB := db.Session(&gorm.Session{NewDB: true}).Model(&p).
 		Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
 	syncDB.Statement.Schema = qb.schema
@@ -284,7 +329,7 @@ func TestInternalEdgeCases(t *testing.T) {
 		}}}},
 	}, "parents", "u")
 
-	// 6. extractChildQueryClauses: unsupported clause error (both child and Many2Many join table) + marker-only + non-clause.Where.
+	// 6. extractChildQueryClauses: unsupported clause error (both child and Many2Many join table) + marker-only + raw WHERE Expr + unsupported WHERE type.
 	sUnsupported := &schema.Schema{QueryClauses: []clause.Interface{nonWhereQueryClause{}}}
 	if _, clauseErr := extractChildQueryClauses(context.Background(), db, sUnsupported, "a"); clauseErr == nil {
 		t.Fatal("expected error for unsupported HAVING clause")
@@ -293,9 +338,19 @@ func TestInternalEdgeCases(t *testing.T) {
 	if res, clauseErr := extractChildQueryClauses(context.Background(), db, sMarker, "a"); clauseErr != nil || len(res.where) != 0 || len(res.joins) != 0 {
 		t.Fatalf("expected empty result for marker-only clause, got %+v err=%v", res, clauseErr)
 	}
-	sBadWhere := &schema.Schema{QueryClauses: []clause.Interface{badWhereExprClause{}}}
-	if res, clauseErr := extractChildQueryClauses(context.Background(), db, sBadWhere, "a"); clauseErr != nil || len(res.where) != 0 {
-		t.Fatalf("expected empty result for non-clause.Where expression, got %+v err=%v", res, clauseErr)
+	sRawWhere := &schema.Schema{QueryClauses: []clause.Interface{rawWhereExprClause{}}}
+	resRawWhere, clauseErr := extractChildQueryClauses(context.Background(), db, sRawWhere, "a")
+	if clauseErr != nil || len(resRawWhere.where) != 1 {
+		t.Fatalf("expected raw clause.Expr on WHERE to be preserved, got %+v err=%v", resRawWhere, clauseErr)
+	}
+	rawCheckStmt := &gorm.Statement{DB: db.Session(&gorm.Session{NewDB: true}), ConnPool: db.ConnPool}
+	resRawWhere.where[0].Build(rawCheckStmt)
+	if rawCheckStmt.SQL.String() != "(1=1)" {
+		t.Fatalf("expected parenthesized raw WHERE expr '(1=1)', got %q", rawCheckStmt.SQL.String())
+	}
+	sUnsupportedWhere := &schema.Schema{QueryClauses: []clause.Interface{unsupportedWhereClause{}}}
+	if _, err := extractChildQueryClauses(context.Background(), db, sUnsupportedWhere, "a"); err == nil {
+		t.Fatal("expected UnsupportedQueryClauseError for non-Where/non-Expr WHERE clause")
 	}
 
 	// Verify existsExpr and buildOrderSubquery surface unsupported QueryClause errors via builder.AddError.

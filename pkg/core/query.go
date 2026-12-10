@@ -10,6 +10,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/schema"
+	"gorm.io/gorm/utils"
 
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
@@ -282,7 +283,35 @@ func syncParentTableAlias(stmt *gorm.Statement) (prevTable, alias string) {
 	return prevTable, ""
 }
 
-func expectedGormSelectDBNames(stmt *gorm.Statement) ([]string, bool) {
+func lookupRelationLocked(s *schema.Schema, name string) (*schema.Relationship, bool) {
+	s.Relationships.Mux.RLock()
+	rel, ok := s.Relationships.Relations[name]
+	s.Relationships.Mux.RUnlock()
+	return rel, ok
+}
+
+func resolveJoinRelations(root *schema.Schema, joinName string) []*schema.Relationship {
+	if rel, ok := lookupRelationLocked(root, joinName); ok {
+		return []*schema.Relationship{rel}
+	}
+	parts := strings.Split(joinName, ".")
+	if len(parts) <= 1 {
+		return nil
+	}
+	cur := root
+	rels := make([]*schema.Relationship, 0, len(parts))
+	for _, part := range parts {
+		rel, ok := lookupRelationLocked(cur, part)
+		if !ok {
+			return nil
+		}
+		rels = append(rels, rel)
+		cur = rel.FieldSchema
+	}
+	return rels
+}
+
+func expectedGormParentSelectDBNames(stmt *gorm.Statement) ([]string, bool) {
 	if len(stmt.Selects) > 0 || stmt.Schema == nil {
 		return nil, false
 	}
@@ -300,23 +329,94 @@ func expectedGormSelectDBNames(stmt *gorm.Statement) ([]string, bool) {
 	if from, ok := stmt.Clauses["FROM"].Expression.(clause.From); ok && len(from.Joins) > 0 {
 		fromHasJoins = true
 	}
-	if (stmt.DB != nil && stmt.QueryFields) || len(stmt.Joins) > 0 || fromHasJoins {
+	if len(stmt.Joins) > 0 || fromHasJoins {
 		return stmt.Schema.DBNames, true
+	}
+	if stmt.DB != nil && stmt.ReflectValue.IsValid() {
+		queryFields := stmt.QueryFields
+		if !queryFields {
+			switch stmt.ReflectValue.Kind() {
+			case reflect.Struct:
+				queryFields = stmt.ReflectValue.Type() != stmt.Schema.ModelType
+			case reflect.Slice:
+				queryFields = stmt.ReflectValue.Type().Elem() != stmt.Schema.ModelType
+			default:
+			}
+		}
+		if queryFields {
+			destStmt := gorm.Statement{DB: stmt.DB}
+			if err := destStmt.Parse(stmt.Dest); err == nil && (stmt.QueryFields || destStmt.Schema.ModelType != stmt.Schema.ModelType) {
+				return destStmt.Schema.DBNames, true
+			}
+		}
 	}
 	return nil, false
 }
 
-func isGormGeneratedSelect(stmt *gorm.Statement, sel clause.Select, prevTable string) bool {
-	expected, ok := expectedGormSelectDBNames(stmt)
-	if !ok || len(sel.Columns) != len(expected) {
-		return false
+func expectedGormJoinSelectCols(stmt *gorm.Statement) []clause.Column {
+	if len(stmt.Joins) == 0 {
+		return nil
 	}
-	for i, col := range sel.Columns {
-		if col.Table != prevTable || col.Name != expected[i] || col.Alias != "" || col.Raw {
-			return false
+	var cols []clause.Column
+	specified := make(map[string]struct{}, len(stmt.Joins))
+	for i := range stmt.Joins {
+		j := &stmt.Joins[i]
+		rels := resolveJoinRelations(stmt.Schema, j.Name)
+		parentAlias := ""
+		for idx, rel := range rels {
+			curAlias := rel.Name
+			if parentAlias != "" {
+				curAlias = utils.NestedRelationName(parentAlias, curAlias)
+			}
+			if _, seen := specified[curAlias]; !seen {
+				tableAlias := curAlias
+				if idx == len(rels)-1 && j.Alias != "" {
+					tableAlias = j.Alias
+				}
+				colStmt := gorm.Statement{
+					Table: tableAlias, DB: stmt.DB, Schema: rel.FieldSchema,
+					Selects: j.Selects, Omits: j.Omits,
+				}
+				selectCols, restricted := colStmt.SelectAndOmitColumns(false, false)
+				for _, dbName := range rel.FieldSchema.DBNames {
+					if v, ok := selectCols[dbName]; (ok && v) || (!ok && !restricted) {
+						cols = append(cols, clause.Column{
+							Table: tableAlias,
+							Name:  dbName,
+							Alias: utils.NestedRelationName(tableAlias, dbName),
+						})
+					}
+				}
+				specified[curAlias] = struct{}{}
+			}
+			parentAlias = curAlias
 		}
 	}
-	return true
+	return cols
+}
+
+func gormGeneratedParentSelectCount(stmt *gorm.Statement, sel clause.Select, prevTable string) (int, bool) {
+	parentNames, ok := expectedGormParentSelectDBNames(stmt)
+	if !ok {
+		return 0, false
+	}
+	assocCols := expectedGormJoinSelectCols(stmt)
+	if len(sel.Columns) != len(parentNames)+len(assocCols) {
+		return 0, false
+	}
+	for i, dbName := range parentNames {
+		col := sel.Columns[i]
+		if col.Table != prevTable || col.Name != dbName || col.Alias != "" || col.Raw {
+			return 0, false
+		}
+	}
+	for i, exp := range assocCols {
+		col := sel.Columns[len(parentNames)+i]
+		if col.Table != exp.Table || col.Name != exp.Name || col.Alias != exp.Alias || col.Raw {
+			return 0, false
+		}
+	}
+	return len(parentNames), true
 }
 
 // installSelectAliasSync clones the query's ClauseBuilders map on a per-query GORM session and
@@ -342,14 +442,16 @@ func buildSelectClauseBuilder(prev clause.ClauseBuilder) clause.ClauseBuilder {
 		if stmt, ok := builder.(*gorm.Statement); ok {
 			prevTable, alias := syncParentTableAlias(stmt)
 			if alias != "" && alias != prevTable && prevTable != "" {
-				if sel, ok := c.Expression.(clause.Select); ok && isGormGeneratedSelect(stmt, sel, prevTable) {
-					cols := make([]clause.Column, len(sel.Columns))
-					copy(cols, sel.Columns)
-					for i := range cols {
-						cols[i].Table = alias
+				if sel, ok := c.Expression.(clause.Select); ok {
+					if parentCount, isGenerated := gormGeneratedParentSelectCount(stmt, sel, prevTable); isGenerated {
+						cols := make([]clause.Column, len(sel.Columns))
+						copy(cols, sel.Columns)
+						for i := range parentCount {
+							cols[i].Table = alias
+						}
+						sel.Columns = cols
+						c.Expression = sel
 					}
-					sel.Columns = cols
-					c.Expression = sel
 				}
 				rewritePrimaryKeyWhereAlias(stmt, prevTable, alias)
 			}
@@ -1006,22 +1108,34 @@ func buildOrderSubquery(builder clause.Builder, o *orderByQuery, ctx queryBuildC
 		writeSQL(builder, "(SELECT ")
 	}
 	builder.WriteQuoted(clause.Column{Table: leafAlias, Name: leafField.DBName})
+	multiHop := len(rels) > 1
 	writeSQL(builder, " FROM ")
-	builder.WriteQuoted(clause.Table{Name: rels[0].FieldSchema.Table, Alias: aliases[0]})
-	writeAliasedJoins(builder, hopClauses[0].joins, rels[0].FieldSchema, aliases[0])
+	var hop0Where []clause.Expression
+	if multiHop && len(hopClauses[0].joins) > 0 {
+		writeIsolatedOrderHop(builder, rels[0].FieldSchema, aliases[0], hopClauses[0])
+	} else {
+		builder.WriteQuoted(clause.Table{Name: rels[0].FieldSchema.Table, Alias: aliases[0]})
+		writeAliasedJoins(builder, hopClauses[0].joins, rels[0].FieldSchema, aliases[0])
+		hop0Where = hopClauses[0].where
+	}
 
 	for i := 1; i < len(rels); i++ {
 		writeSQL(builder, " INNER JOIN ")
-		builder.WriteQuoted(clause.Table{Name: rels[i].FieldSchema.Table, Alias: aliases[i]})
+		var hopWhere []clause.Expression
+		if len(hopClauses[i].joins) > 0 {
+			writeIsolatedOrderHop(builder, rels[i].FieldSchema, aliases[i], hopClauses[i])
+		} else {
+			builder.WriteQuoted(clause.Table{Name: rels[i].FieldSchema.Table, Alias: aliases[i]})
+			hopWhere = hopClauses[i].where
+		}
 		writeSQL(builder, " ON ")
 		onExprs := buildJoinConditions(rels[i], aliases[i-1], aliases[i])
-		onExprs = append(onExprs, hopClauses[i].where...)
+		onExprs = append(onExprs, hopWhere...)
 		writeAndExprs(builder, onExprs)
-		writeAliasedJoins(builder, hopClauses[i].joins, rels[i].FieldSchema, aliases[i])
 	}
 
 	whereExprs := buildJoinConditions(rels[0], ctx.parentTable, aliases[0])
-	whereExprs = append(whereExprs, hopClauses[0].where...)
+	whereExprs = append(whereExprs, hop0Where...)
 	writeSQL(builder, " WHERE ")
 	writeAndExprs(builder, whereExprs)
 
@@ -1094,16 +1208,29 @@ func extractChildQueryClauses(stmtCtx context.Context, db *gorm.DB, s *schema.Sc
 
 	var out childQueryClauses
 	for name, c := range tmpStmt.Clauses {
-		if name == "WHERE" {
-			if where, ok := c.Expression.(clause.Where); ok && len(where.Exprs) > 0 {
-				out.where = []clause.Expression{&aliasedWhereExpr{where: where, childSchema: s, tableAlias: tableAlias}}
-			}
-			continue
-		}
 		if c.Expression == nil && c.Builder == nil {
 			continue
 		}
-		if name == "FROM" {
+		if name == "WHERE" && c.Builder == nil {
+			switch expr := c.Expression.(type) {
+			case clause.Where:
+				if len(expr.Exprs) > 0 {
+					out.where = []clause.Expression{&aliasedWhereExpr{where: expr, childSchema: s, tableAlias: tableAlias}}
+				}
+				continue
+			case clause.Expr:
+				if strings.TrimSpace(expr.SQL) != "" {
+					out.where = []clause.Expression{&aliasedWhereExpr{
+						where:       clause.Where{Exprs: []clause.Expression{expr}},
+						childSchema: s,
+						tableAlias:  tableAlias,
+					}}
+				}
+				continue
+			default:
+			}
+		}
+		if name == "FROM" && c.Builder == nil {
 			if from, ok := c.Expression.(clause.From); ok && len(from.Tables) == 0 && len(from.Joins) > 0 {
 				out.joins = from.Joins
 				continue
@@ -1112,6 +1239,20 @@ func extractChildQueryClauses(stmtCtx context.Context, db *gorm.DB, s *schema.Sc
 		return childQueryClauses{}, NewError("UnsupportedQueryClauseError", "Unsupported relationship QueryClause: "+name, "clause", name)
 	}
 	return out, nil
+}
+
+func writeIsolatedOrderHop(builder clause.Builder, s *schema.Schema, alias string, hc childQueryClauses) {
+	writeSQL(builder, "(SELECT ")
+	builder.WriteQuoted(clause.Table{Name: alias})
+	writeSQL(builder, ".* FROM ")
+	builder.WriteQuoted(clause.Table{Name: s.Table, Alias: alias})
+	writeAliasedJoins(builder, hc.joins, s, alias)
+	if len(hc.where) > 0 {
+		writeSQL(builder, " WHERE ")
+		writeAndExprs(builder, hc.where)
+	}
+	writeSQL(builder, ") AS ")
+	builder.WriteQuoted(clause.Table{Name: alias})
 }
 
 func writeAliasedJoins(builder clause.Builder, joins []clause.Join, childSchema *schema.Schema, tableAlias string) {

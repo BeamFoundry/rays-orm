@@ -604,12 +604,20 @@ func (JoinAndPKTag) QueryClauses(*schema.Field) []clause.Interface {
 	return []clause.Interface{joinAndPKClause{}}
 }
 
+type CustomPKLeaf struct {
+	Code            string `gorm:"primaryKey"`
+	CustomPKChildID string
+	Label           string
+	Filter          JoinAndPKTag
+}
+
 //nolint:govet // Test entity
 type CustomPKChild struct {
 	Code           string `gorm:"primaryKey"`
 	CustomPKParent uint
 	Label          string
 	Filter         JoinAndPKTag
+	Leaf           CustomPKLeaf `gorm:"foreignKey:CustomPKChildID;references:Code"`
 }
 
 //nolint:govet // Test entity
@@ -623,8 +631,9 @@ type CustomPKParent struct {
 type CustomPKParentRepository struct {
 	OrmRepository[CustomPKParent, uint]
 
-	findAnyByChildrenIsNotNull            func(...OrmQueryFunc) []CustomPKParent
-	findAllByNameLikeOrderByChildLabelAsc func(string) []CustomPKParent
+	findAnyByChildrenIsNotNull                func(...OrmQueryFunc) []CustomPKParent
+	findAllByNameLikeOrderByChildLabelAsc     func(string) []CustomPKParent
+	findAllByNameLikeOrderByChildLeafLabelAsc func(string) []CustomPKParent
 }
 
 func ptrStr(s string) *string {
@@ -1594,6 +1603,75 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			)
 			Expect(omitRows).To(HaveLen(2))
 
+			// Association Joins("Address") under aliased FROM rewrites parent qualifiers to "u" while preserving Address.* association qualifiers.
+			var joinedRows []Customer
+			Expect(repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Joins("Address").
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+				}).
+				Find(&joinedRows).Error).NotTo(HaveOccurred())
+			Expect(joinedRows).To(HaveLen(2))
+			Expect(joinedRows[0].Name).To(Equal("Carol"))
+			Expect(joinedRows[0].Address.ZipCode).To(Equal("75008"))
+
+			var joinedDryRows []Customer
+			joinedDryStmt := repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Session(&gorm.Session{DryRun: true}).
+				Joins("Address").
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+				}).
+				Find(&joinedDryRows).Statement
+			Expect(joinedDryStmt.SQL.String()).To(ContainSubstring("`u`.`name`"))
+			Expect(joinedDryStmt.SQL.String()).To(ContainSubstring("`Address`.`zip_code` AS `Address__zip_code`"))
+
+			// Explicit caller SELECT qualifier remains unchanged even when Joins("Address") is present.
+			var callerJoinSelRows []Customer
+			callerJoinSelStmt := repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Session(&gorm.Session{DryRun: true}).
+				Joins("Address").
+				Clauses(clause.Select{Columns: []clause.Column{{Table: "customers", Name: "name"}}}).
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+				}).
+				Find(&callerJoinSelRows).Statement
+			Expect(callerJoinSelStmt.SQL.String()).To(ContainSubstring("SELECT `customers`.`name`"))
+
+			// Smaller DTO struct & slice destinations (with QueryFields=false) rewrite generated parent qualifiers to alias "u".
+			type CustomerSummary struct {
+				Name string
+				ID   uint
+			}
+			dtoDB := openManagedSQLiteDB(nil)
+			Expect(dtoDB.AutoMigrate(&Country{}, &Company{}, &Customer{}, &PrimaryAddress{}, &Address{}, &Order{}, &OrderItem{}, &Tag{}, &Note{})).NotTo(HaveOccurred())
+			Expect(dtoDB.Create(&Customer{Name: "Alice", Code: "A1", Address: PrimaryAddress{City: "Paris", ZipCode: "75001"}}).Error).NotTo(HaveOccurred())
+			Expect(dtoDB.Create(&Customer{Name: "Carol", Code: "C1", Address: PrimaryAddress{City: "LA", ZipCode: "90001"}}).Error).NotTo(HaveOccurred())
+
+			GetContainer().Reset()
+			dtoRepo := &CustomerRepository{}
+			AddBeamFor(dtoDB)
+			AddBeamFor(dtoRepo)
+			GetContainer().EnableScanning()
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			var dtoSlice []CustomerSummary
+			Expect(dtoRepo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+				}).
+				Find(&dtoSlice).Error).NotTo(HaveOccurred())
+			Expect(dtoSlice).To(HaveLen(2))
+			Expect(dtoSlice[0].Name).To(Equal("Carol"))
+
+			var dtoOne CustomerSummary
+			Expect(dtoRepo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
+				Scopes(func(d *gorm.DB) *gorm.DB {
+					return d.Clauses(clause.From{Tables: []clause.Table{{Name: clause.CurrentTable, Alias: "u"}}})
+				}).
+				Take(&dtoOne).Error).NotTo(HaveOccurred())
+			Expect(dtoOne.Name).To(Equal("Carol"))
+
 			// Configured ClauseBuilders["SELECT"] on the DB must still be invoked while alias sync updates QueryFields & SoftDelete!
 			customSelectInvoked := false
 			cbDB := openManagedSQLiteDB(&gorm.Config{
@@ -1782,7 +1860,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			GetContainer().Reset()
 
 			joinDB := openManagedSQLiteDB(nil)
-			Expect(joinDB.AutoMigrate(&ChildStatus{}, &CustomPKParent{}, &CustomPKChild{})).NotTo(HaveOccurred())
+			Expect(joinDB.AutoMigrate(&ChildStatus{}, &CustomPKParent{}, &CustomPKChild{}, &CustomPKLeaf{})).NotTo(HaveOccurred())
 
 			repo := &CustomPKParentRepository{}
 			AddBeamFor(joinDB)
@@ -1791,34 +1869,66 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
 
 			Expect(joinDB.Create(&ChildStatus{ChildCode: "C-OK", Active: true}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "C-OK-2", Active: true}).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&ChildStatus{ChildCode: "C-INACTIVE", Active: false}).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&ChildStatus{ChildCode: "EXCLUDED", Active: true}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "L-OK-1", Active: true}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "L-OK-2", Active: true}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "L-INACTIVE-1", Active: false}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "L-INACTIVE-2", Active: false}).Error).NotTo(HaveOccurred())
 
 			Expect(joinDB.Create(&CustomPKParent{
-				Name:     "Matched",
-				Children: []CustomPKChild{{Code: "C-OK", Label: "B"}},
+				Name: "Matched",
+				Children: []CustomPKChild{{
+					Code:  "C-OK",
+					Label: "B",
+					Leaf:  CustomPKLeaf{Code: "L-OK-1", Label: "Z-LEAF"},
+				}},
 			}).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&CustomPKParent{
-				Name:     "InactiveChild",
-				Children: []CustomPKChild{{Code: "C-INACTIVE", Label: "A"}},
+				Name: "InactiveLeaf",
+				Children: []CustomPKChild{{
+					Code:  "C-OK-2",
+					Label: "A",
+					Leaf:  CustomPKLeaf{Code: "L-INACTIVE-2", Label: "A-LEAF"},
+				}},
 			}).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&CustomPKParent{
-				Name:     "ExcludedByPK",
-				Children: []CustomPKChild{{Code: "EXCLUDED", Label: "A"}},
+				Name: "InactiveChild",
+				Children: []CustomPKChild{{
+					Code:  "C-INACTIVE",
+					Label: "A",
+					Leaf:  CustomPKLeaf{Code: "L-OK-2", Label: "A-LEAF"},
+				}},
+			}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&CustomPKParent{
+				Name: "ExcludedByPK",
+				Children: []CustomPKChild{{
+					Code:  "EXCLUDED",
+					Label: "A",
+					Leaf:  CustomPKLeaf{Code: "L-INACTIVE-1", Label: "B-LEAF"},
+				}},
 			}).Error).NotTo(HaveOccurred())
 
-			// Only "Matched" passes BOTH the child_statuses JOIN (active=true) AND child PrimaryColumn <> "EXCLUDED".
+			// Only "Matched" and "InactiveLeaf" pass BOTH the child_statuses JOIN (active=true) AND child PrimaryColumn <> "EXCLUDED".
 			res := repo.findAnyByChildrenIsNotNull()
-			Expect(res).To(HaveLen(1))
-			Expect(res[0].Name).To(Equal("Matched"))
+			Expect(res).To(HaveLen(2))
+			Expect([]string{res[0].Name, res[1].Name}).To(ConsistOf("Matched", "InactiveLeaf"))
 
-			// Unscoped includes all 3 parents.
-			Expect(repo.findAnyByChildrenIsNotNull(WithUnscoped())).To(HaveLen(3))
+			// Unscoped includes all 4 parents.
+			Expect(repo.findAnyByChildrenIsNotNull(WithUnscoped())).To(HaveLen(4))
 
 			// 1-to-1 OrderBy subquery also preserves the child_statuses JOIN and resolves child PrimaryColumn.
 			ordered := repo.findAllByNameLikeOrderByChildLabelAsc("%")
-			Expect(ordered).To(HaveLen(3))
-			Expect(ordered[2].Name).To(Equal("Matched"))
+			Expect(ordered).To(HaveLen(4))
+			Expect(ordered[2].Name).To(Equal("InactiveLeaf"))
+			Expect(ordered[3].Name).To(Equal("Matched"))
+
+			// Multi-hop 1-to-1 OrderBy isolates hop JOIN namespaces when BOTH hops join child_statuses AS cs:
+			// InactiveChild fails hop 0 cs.active, ExcludedByPK fails hop 0 PK, InactiveLeaf passes hop 0 but fails hop 1 cs.active.
+			multiOrdered := repo.findAllByNameLikeOrderByChildLeafLabelAsc("%")
+			Expect(multiOrdered).To(HaveLen(4))
+			Expect(multiOrdered[3].Name).To(Equal("Matched"))
 		})
 
 		It("emits all composite primary-key columns in schema order as single-row tie-breakers", func() {
