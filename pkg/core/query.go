@@ -741,7 +741,13 @@ func (e *existsExpr) Build(builder clause.Builder) {
 	var whereExprs []clause.Expression
 	if e.rel.Type == schema.Many2Many && e.rel.JoinTable != nil {
 		var onExprs []clause.Expression
+		joinCols := make([]string, 0, len(e.rel.References))
+		seenJoinCols := make(map[string]struct{}, len(e.rel.References))
 		for _, ref := range e.rel.References {
+			if _, ok := seenJoinCols[ref.ForeignKey.DBName]; !ok {
+				seenJoinCols[ref.ForeignKey.DBName] = struct{}{}
+				joinCols = append(joinCols, ref.ForeignKey.DBName)
+			}
 			if ref.OwnPrimaryKey {
 				whereExprs = append(whereExprs, clause.Eq{
 					Column: clause.Column{Table: e.parentTable, Name: ref.PrimaryKey.DBName},
@@ -755,11 +761,14 @@ func (e *existsExpr) Build(builder clause.Builder) {
 			}
 		}
 		writeSQL(builder, " INNER JOIN ")
-		builder.WriteQuoted(clause.Table{Name: e.rel.JoinTable.Table, Alias: e.joinAlias})
+		if len(joinClauses.joins) > 0 {
+			writeIsolatedTableSource(builder, e.rel.JoinTable, e.joinAlias, joinClauses, joinCols)
+		} else {
+			builder.WriteQuoted(clause.Table{Name: e.rel.JoinTable.Table, Alias: e.joinAlias})
+			whereExprs = append(whereExprs, joinClauses.where...)
+		}
 		writeSQL(builder, " ON ")
 		writeAndExprs(builder, onExprs)
-		writeAliasedJoins(builder, joinClauses.joins, e.rel.JoinTable, e.joinAlias)
-		whereExprs = append(whereExprs, joinClauses.where...)
 	} else {
 		whereExprs = append(whereExprs, buildJoinConditions(e.rel, e.parentTable, e.alias)...)
 	}
@@ -1112,7 +1121,7 @@ func buildOrderSubquery(builder clause.Builder, o *orderByQuery, ctx queryBuildC
 	writeSQL(builder, " FROM ")
 	var hop0Where []clause.Expression
 	if multiHop && len(hopClauses[0].joins) > 0 {
-		writeIsolatedOrderHop(builder, rels[0].FieldSchema, aliases[0], hopClauses[0], requiredOrderHopColumns(rels, 0, leafField))
+		writeIsolatedTableSource(builder, rels[0].FieldSchema, aliases[0], hopClauses[0], requiredOrderHopColumns(rels, 0, leafField))
 	} else {
 		builder.WriteQuoted(clause.Table{Name: rels[0].FieldSchema.Table, Alias: aliases[0]})
 		writeAliasedJoins(builder, hopClauses[0].joins, rels[0].FieldSchema, aliases[0])
@@ -1123,7 +1132,7 @@ func buildOrderSubquery(builder clause.Builder, o *orderByQuery, ctx queryBuildC
 		writeSQL(builder, " INNER JOIN ")
 		var hopWhere []clause.Expression
 		if len(hopClauses[i].joins) > 0 {
-			writeIsolatedOrderHop(builder, rels[i].FieldSchema, aliases[i], hopClauses[i], requiredOrderHopColumns(rels, i, leafField))
+			writeIsolatedTableSource(builder, rels[i].FieldSchema, aliases[i], hopClauses[i], requiredOrderHopColumns(rels, i, leafField))
 		} else {
 			builder.WriteQuoted(clause.Table{Name: rels[i].FieldSchema.Table, Alias: aliases[i]})
 			hopWhere = hopClauses[i].where
@@ -1285,7 +1294,7 @@ func requiredOrderHopColumns(rels []*schema.Relationship, hopIdx int, leafField 
 	return cols
 }
 
-func writeIsolatedOrderHop(builder clause.Builder, s *schema.Schema, alias string, hc childQueryClauses, cols []string) {
+func writeIsolatedTableSource(builder clause.Builder, s *schema.Schema, alias string, hc childQueryClauses, cols []string) {
 	writeSQL(builder, "(SELECT ")
 	for i, col := range cols {
 		if i > 0 {

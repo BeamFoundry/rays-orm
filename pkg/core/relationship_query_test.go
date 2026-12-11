@@ -612,10 +612,16 @@ type CustomPKLeaf struct {
 	Filter          JoinAndPKTag
 }
 
+type CustomPKTag struct {
+	Code   string `gorm:"primaryKey"`
+	Name   string
+	Filter JoinAndPKTag
+}
+
 type CustomPKParentTag struct {
 	Code             string `gorm:"primaryKey"`
+	CustomPKTagCode  string
 	CustomPKParentID uint
-	TagID            uint
 	Filter           JoinAndPKTag
 }
 
@@ -634,7 +640,7 @@ type CustomPKParent struct {
 	Name     string
 	Child    CustomPKChild   `gorm:"foreignKey:CustomPKParent"`
 	Children []CustomPKChild `gorm:"foreignKey:CustomPKParent"`
-	Tags     []Tag           `gorm:"many2many:custom_pk_parent_tags;"`
+	Tags     []CustomPKTag   `gorm:"many2many:custom_pk_parent_tags;"`
 }
 
 type CustomPKParentRepository struct {
@@ -1872,7 +1878,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 
 			joinDB := openManagedSQLiteDB(nil)
 			Expect(joinDB.SetupJoinTable(&CustomPKParent{}, "Tags", &CustomPKParentTag{})).NotTo(HaveOccurred())
-			Expect(joinDB.AutoMigrate(&ChildStatus{}, &Tag{}, &CustomPKParent{}, &CustomPKChild{}, &CustomPKLeaf{}, &CustomPKParentTag{})).NotTo(HaveOccurred())
+			Expect(joinDB.AutoMigrate(&ChildStatus{}, &CustomPKTag{}, &CustomPKParent{}, &CustomPKChild{}, &CustomPKLeaf{}, &CustomPKParentTag{})).NotTo(HaveOccurred())
 
 			repo := &CustomPKParentRepository{}
 			AddBeamFor(joinDB)
@@ -1888,11 +1894,16 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			Expect(joinDB.Create(&ChildStatus{ChildCode: "L-OK-2", Active: true}).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&ChildStatus{ChildCode: "L-INACTIVE-1", Active: false}).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&ChildStatus{ChildCode: "L-INACTIVE-2", Active: false}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "TAG-OK", Active: true}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "TAG-INACTIVE", Active: false}).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&ChildStatus{ChildCode: "JT-OK", Active: true}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&ChildStatus{ChildCode: "JT-OK-2", Active: true}).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&ChildStatus{ChildCode: "JT-INACTIVE", Active: false}).Error).NotTo(HaveOccurred())
 
-			vipTag := Tag{Name: "VIP"}
-			Expect(joinDB.Create(&vipTag).Error).NotTo(HaveOccurred())
+			activeTag := CustomPKTag{Code: "TAG-OK", Name: "VIP"}
+			inactiveTag := CustomPKTag{Code: "TAG-INACTIVE", Name: "VIP"}
+			Expect(joinDB.Create(&activeTag).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&inactiveTag).Error).NotTo(HaveOccurred())
 
 			matchedParent := CustomPKParent{
 				Name: "Matched",
@@ -1912,14 +1923,15 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 				}},
 			}
 			Expect(joinDB.Create(&inactiveLeafParent).Error).NotTo(HaveOccurred())
-			Expect(joinDB.Create(&CustomPKParent{
+			inactiveChildParent := CustomPKParent{
 				Name: "InactiveChild",
 				Children: []CustomPKChild{{
 					Code:  "C-INACTIVE",
 					Label: "A",
 					Leaf:  CustomPKLeaf{Code: "L-OK-2", Label: "A-LEAF"},
 				}},
-			}).Error).NotTo(HaveOccurred())
+			}
+			Expect(joinDB.Create(&inactiveChildParent).Error).NotTo(HaveOccurred())
 			Expect(joinDB.Create(&CustomPKParent{
 				Name: "ExcludedByPK",
 				Children: []CustomPKChild{{
@@ -1929,8 +1941,12 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 				}},
 			}).Error).NotTo(HaveOccurred())
 
-			Expect(joinDB.Create(&CustomPKParentTag{Code: "JT-OK", CustomPKParentID: matchedParent.ID, TagID: vipTag.ID}).Error).NotTo(HaveOccurred())
-			Expect(joinDB.Create(&CustomPKParentTag{Code: "JT-INACTIVE", CustomPKParentID: inactiveLeafParent.ID, TagID: vipTag.ID}).Error).NotTo(HaveOccurred())
+			// Matched: active join link + active tag -> matches.
+			// InactiveLeaf: inactive join link + active tag -> excluded by join-model lookup JOIN.
+			// InactiveChild: active join link + inactive tag -> excluded by child-model lookup JOIN.
+			Expect(joinDB.Create(&CustomPKParentTag{Code: "JT-OK", CustomPKParentID: matchedParent.ID, CustomPKTagCode: activeTag.Code}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&CustomPKParentTag{Code: "JT-INACTIVE", CustomPKParentID: inactiveLeafParent.ID, CustomPKTagCode: activeTag.Code}).Error).NotTo(HaveOccurred())
+			Expect(joinDB.Create(&CustomPKParentTag{Code: "JT-OK-2", CustomPKParentID: inactiveChildParent.ID, CustomPKTagCode: inactiveTag.Code}).Error).NotTo(HaveOccurred())
 
 			// Only "Matched" and "InactiveLeaf" pass BOTH the child_statuses JOIN (active=true) AND child PrimaryColumn <> "EXCLUDED".
 			res := repo.findAnyByChildrenIsNotNull()
@@ -1940,11 +1956,11 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			// Unscoped includes all 4 parents.
 			Expect(repo.findAnyByChildrenIsNotNull(WithUnscoped())).To(HaveLen(4))
 
-			// Many2Many join-table QueryClause with lookup JOIN evaluates join-table WHERE after lookup joins.
+			// Many2Many with colliding child-model and join-model lookup JOIN aliases ("cs") isolates both namespaces and enforces both models' predicates.
 			taggedScoped := repo.findAnyByTagsName("VIP")
 			Expect(taggedScoped).To(HaveLen(1))
 			Expect(taggedScoped[0].Name).To(Equal("Matched"))
-			Expect(repo.findAnyByTagsName("VIP", WithUnscoped())).To(HaveLen(2))
+			Expect(repo.findAnyByTagsName("VIP", WithUnscoped())).To(HaveLen(3))
 
 			// 1-to-1 OrderBy subquery also preserves the child_statuses JOIN and resolves child PrimaryColumn.
 			ordered := repo.findAllByNameLikeOrderByChildLabelAsc("%")
