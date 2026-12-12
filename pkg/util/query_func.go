@@ -28,9 +28,8 @@ func Paginate(page, pageSize int) OrmQueryFunc {
 		if p > math.MaxInt/pageSize {
 			tx := db.Session(&gorm.Session{})
 			err := NewError("PaginationOverflowError", "pagination offset overflow", "page", page, "pageSize", pageSize)
-			if addErr := tx.AddError(err); addErr != nil {
-				return tx
-			}
+			//nolint:errcheck // GORM AddError stores error on tx.Error and returns it
+			tx.AddError(err)
 			return tx
 		}
 		offset := p * pageSize

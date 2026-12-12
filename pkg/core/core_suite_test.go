@@ -327,6 +327,18 @@ var _ = Describe("UserRepository", func() {
 		Expect(err).NotTo(HaveOccurred())
 		users := userRepository.FindAllByAgeIn([]uint{25, 30})
 		Expect(users).To(HaveLen(2))
+		Expect(userRepository.findAllByAgeNotIn([]uint{25, 30})).To(HaveLen(1))
+		Expect(userRepository.findAllByAgeGreaterThan(25)).To(HaveLen(2))
+
+		gte := userRepository.findAllByAgeGreaterThanOrEqual(30)
+		Expect(gte).To(HaveLen(2))
+		Expect([]uint{gte[0].Age, gte[1].Age}).To(ConsistOf(uint(30), uint(35)))
+
+		Expect(userRepository.findAllByAgeLessThan(35)).To(HaveLen(2))
+
+		lte := userRepository.findAllByAgeLessThanOrEqual(30)
+		Expect(lte).To(HaveLen(2))
+		Expect([]uint{lte[0].Age, lte[1].Age}).To(ConsistOf(uint(25), uint(30)))
 	})
 
 	It("can find many records with Between", func() {

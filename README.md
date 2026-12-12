@@ -193,6 +193,17 @@ and an optional direction (`Asc` or `Desc`, defaulting to `Asc`). Multiple sorti
 | `In` | `IN (...)` | 1 (Slice of Field Type) | `findByRoleIn([]string)` |
 | `NotIn` | `NOT IN (...)` | 1 (Slice of Field Type) | `findByStatusNotIn([]int)` |
 
+#### Filtering & Ordering on Relationships
+
+Rays ORM uses GORM's `schema.Parse` to discover embedded structs (`gorm.Model`, `gorm:"embedded;embeddedPrefix:..."`), custom `gorm:"column:..."` tags, `NamingStrategy` rules, and mapped relationships (`HasOne`, `BelongsTo`, `HasMany`, `Many2Many`, polymorphic, and self-referencing):
+
+* **1-to-1 / 1-to-many / Many2Many:** `findAnyByAddressZipCode(string)`, `findAnyByAddressesZipCode(string)`, `findAnyByAddressesZipCodeIn([]string)`, `findAnyByTagsNameIn([]string)`
+* **Multi-level nested paths:** `findAnyByOrdersStatusAndOrdersItemsSku(string, string)`
+* **Relation existence:** `findAnyByAddressIsNull()` (`NOT EXISTS`), `findAnyByAddressesIsNotNull()` (`EXISTS`)
+* **1-to-1 `OrderBy`:** `findAllByNameLikeOrderByAddressZipCodeAsc(string)` (uses a one-row correlated scalar subquery — `TOP 1` on SQL Server, `LIMIT 1` otherwise — so parent rows are never duplicated; ordering by to-many relationships is rejected at startup)
+
+Relationship conditions compile to correlated `EXISTS` subqueries grouped in Disjunctive Normal Form (`OR` of `AND` branches): parent rows are **never duplicated** (pair `Paginate` with a stable unique sort key such as `OrderByIDAsc` for consistent ordering across pages), `And` on the same relation matches the **same child record**, `Or` across relation branches (`findAnyByAddressesCityOrAddressesZipCode`) can match the **same or another child record** (while mixing a parent predicate like `findAnyByNameOrAddressesZipCode` still includes parents with zero related rows when the parent predicate matches), and soft-deleted child or join-table records are excluded unless `WithUnscoped()` is used. Pass `WithPreload(...)` via `...OrmQueryFunc` to hydrate associations.
+
 #### Security: SQL Injection Prevention
 
 It is crucial to note that Rays ORM does **not** concatenate raw strings to build queries. Under the framework hood, your method
