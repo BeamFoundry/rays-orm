@@ -49,9 +49,105 @@ require_clean_worktree() {
 	fi
 }
 
-# Print "<sha> <subject>" lines for commits in target..source that are not yet
-# present in target (matching both git cherry patch-IDs and cherry-pick -x
-# trailers), excluding commits whose subject matches ignore_regex.
+# Extract full commit SHAs from genuine `git cherry-pick -x` footer lines in
+# commits in merge_base..target_ref. Only standalone anchored
+# `(cherry picked from commit <40-or-64-hex>)` lines inside a commit's trailing
+# footer paragraph (preceded by a blank line and containing only cherry-pick
+# markers and standard Git trailers, never quoted prose or the subject line)
+# are accepted.
+extract_cherry_picked_shas() {
+	local merge_base="$1"
+	local target_ref="$2"
+
+	local log_out
+	log_out="$(git log --format='%x1e%B' "${merge_base}..${target_ref}")" || {
+		echo "ERROR: Could not inspect commit log '${merge_base}..${target_ref}'." >&2
+		return 1
+	}
+
+	printf '%s\n' "$log_out" | awk '
+		function flush_commit(    end, start, i, line, sha, valid, count, shas) {
+			if (nlines <= 1) {
+				nlines = 0
+				return
+			}
+			end = nlines
+			while (end > 1 && lines[end] ~ /^[[:space:]]*$/) {
+				end--
+			}
+			# Locate the start of the final paragraph.
+			start = end
+			while (start > 1 && lines[start - 1] !~ /^[[:space:]]*$/) {
+				start--
+			}
+			# A conforming footer paragraph must not be the subject paragraph.
+			if (start <= 1) {
+				nlines = 0
+				return
+			}
+			valid = 1
+			count = 0
+			for (i = start; i <= end; i++) {
+				line = lines[i]
+				if (line ~ /^\(cherry picked from commit [0-9a-f]+\)$/) {
+					sha = line
+					sub(/^\(cherry picked from commit /, "", sha)
+					sub(/\)$/, "", sha)
+					if (length(sha) == 40 || length(sha) == 64) {
+						shas[++count] = sha
+						continue
+					}
+				}
+				if (line ~ /^[A-Za-z0-9][A-Za-z0-9-]*:[[:space:]]+/) {
+					continue
+				}
+				valid = 0
+				break
+			}
+			if (valid) {
+				for (i = 1; i <= count; i++) {
+					print shas[i]
+				}
+			}
+			nlines = 0
+		}
+		{
+			sub(/\r$/, "", $0)
+			if (substr($0, 1, 1) == "\036") {
+				flush_commit()
+				lines[++nlines] = substr($0, 2)
+				next
+			}
+			if (nlines > 0) {
+				lines[++nlines] = $0
+			}
+		}
+		END {
+			flush_commit()
+		}
+	'
+}
+
+sha_in_list() {
+	local sha="$1"
+	local list="$2"
+	local item
+	if [[ -z "$list" ]]; then
+		return 1
+	fi
+	while IFS= read -r item; do
+		[[ -n "$item" ]] || continue
+		if [[ "$sha" == "$item" ]]; then
+			return 0
+		fi
+	done <<< "$list"
+	return 1
+}
+
+# Print "<sha> <subject>" lines for non-merge commits in target..source that are
+# not yet present in target (matching both git cherry patch-IDs and verified
+# `git cherry-pick -x` footer SHAs), excluding commits whose subject matches
+# ignore_regex.
 find_unsynced_commits() {
 	local target_ref="$1"
 	local source_ref="$2"
@@ -63,15 +159,8 @@ find_unsynced_commits() {
 		return 1
 	}
 
-	local log_out
-	log_out="$(git log --format='%B' "${merge_base}..${target_ref}")" || {
-		echo "ERROR: Could not inspect commit log '${merge_base}..${target_ref}'." >&2
-		return 1
-	}
-
 	local picked_shas
-	picked_shas="$(printf '%s\n' "$log_out" \
-		| sed -n 's/.*(cherry picked from commit \([0-9a-f]\{7,40\}\)).*/\1/p')"
+	picked_shas="$(extract_cherry_picked_shas "$merge_base" "$target_ref")" || return 1
 
 	local cherry_out
 	cherry_out="$(git cherry -v "$target_ref" "$source_ref")" || {
@@ -79,7 +168,7 @@ find_unsynced_commits() {
 		return 1
 	}
 
-	local line sign sha subject is_picked psha
+	local line sign sha subject
 	while IFS= read -r line; do
 		[[ -n "$line" ]] || continue
 		sign="${line%% *}"
@@ -98,17 +187,7 @@ find_unsynced_commits() {
 		fi
 
 		# Skip commits explicitly synced via `git cherry-pick -x`.
-		is_picked=0
-		if [[ -n "$picked_shas" ]]; then
-			while IFS= read -r psha; do
-				[[ -n "$psha" ]] || continue
-				if [[ "$sha" == "$psha"* ]]; then
-					is_picked=1
-					break
-				fi
-			done <<< "$picked_shas"
-		fi
-		if [[ "$is_picked" -eq 1 ]]; then
+		if sha_in_list "$sha" "$picked_shas"; then
 			continue
 		fi
 
@@ -116,34 +195,89 @@ find_unsynced_commits() {
 	done <<< "$cherry_out"
 }
 
-# Compare require versions in origin/main:<mod_file> vs HEAD:<mod_file>.
-# Returns 0 if HEAD is at or ahead of main (or if <mod_file> does not exist on
-# main yet), 1 if regressions are found (printed to stdout), or 2 if go.mod
-# cannot be inspected/parsed.
+# Print "<sha> <subject>" lines for merge commits in target..source that carry
+# merge-only changes (non-empty `git diff-tree --cc` combined diff beyond their
+# parents) and are not acknowledged in target via a `git cherry-pick -x` footer,
+# excluding commits whose subject matches ignore_regex.
+find_unsynced_merges() {
+	local target_ref="$1"
+	local source_ref="$2"
+	local ignore_regex="$3"
+
+	local merge_base
+	merge_base="$(git merge-base "$target_ref" "$source_ref")" || {
+		echo "ERROR: Could not determine merge-base between '${target_ref}' and '${source_ref}'." >&2
+		return 1
+	}
+
+	local picked_shas
+	picked_shas="$(extract_cherry_picked_shas "$merge_base" "$target_ref")" || return 1
+
+	local merges_out
+	merges_out="$(git rev-list --merges --reverse "${target_ref}..${source_ref}")" || {
+		echo "ERROR: 'git rev-list --merges ${target_ref}..${source_ref}' failed." >&2
+		return 1
+	}
+
+	local sha cc_files subject
+	while IFS= read -r sha; do
+		[[ -n "$sha" ]] || continue
+
+		cc_files="$(git diff-tree --cc --no-commit-id -r --name-only "$sha")" || {
+			echo "ERROR: 'git diff-tree --cc' failed for merge commit '${sha}'." >&2
+			return 1
+		}
+		if [[ -z "$cc_files" ]]; then
+			continue
+		fi
+
+		subject="$(git log -1 --format='%s' "$sha")" || {
+			echo "ERROR: Could not inspect subject for merge commit '${sha}'." >&2
+			return 1
+		}
+
+		if [[ -n "$ignore_regex" && "$subject" =~ $ignore_regex ]]; then
+			continue
+		fi
+
+		if sha_in_list "$sha" "$picked_shas"; then
+			continue
+		fi
+
+		printf '%s %s\n' "$sha" "$subject"
+	done <<< "$merges_out"
+}
+
+# Compare require versions in <main_sha>:<mod_file> vs <head_sha>:<mod_file>.
+# Returns 0 if head_sha is at or ahead of main_sha (or if <mod_file> does not
+# exist at main_sha yet), 1 if regressions are found (printed to stdout), or 2
+# if go.mod cannot be inspected/parsed.
 check_gomod_regressions() {
-	local main_ref="$1"
-	local mod_file="${2:-go.mod}"
+	local main_sha="$1"
+	local head_sha="$2"
+	local mod_file="${3:-go.mod}"
+	local main_label="${4:-$main_sha}"
 	local slug="${mod_file//\//_}"
 	local main_mod="$TMP_DIR/main.${slug}"
 	local head_mod="$TMP_DIR/head.${slug}"
 	local main_printed="$TMP_DIR/main.${slug}.printed"
 	local head_printed="$TMP_DIR/head.${slug}.printed"
 
-	if ! git cat-file -e "${main_ref}:${mod_file}" 2>/dev/null; then
+	if ! git cat-file -e "${main_sha}:${mod_file}" 2>/dev/null; then
 		return 0
 	fi
 
-	git show "${main_ref}:${mod_file}" > "$main_mod" || {
-		echo "ERROR: Could not read '${main_ref}:${mod_file}'." >&2
+	git show "${main_sha}:${mod_file}" > "$main_mod" || {
+		echo "ERROR: Could not read '${main_label}:${mod_file}' (${main_sha:0:7})." >&2
 		return 2
 	}
-	cp -- "$mod_file" "$head_mod" || {
-		echo "ERROR: Could not copy local '${mod_file}'." >&2
+	git show "${head_sha}:${mod_file}" > "$head_mod" || {
+		echo "ERROR: Could not read '${head_sha:0:7}:${mod_file}'." >&2
 		return 2
 	}
 
 	GOWORK=off "$GO_BIN" mod edit -print "$main_mod" > "$main_printed" || {
-		echo "ERROR: Could not parse '${main_ref}:${mod_file}' with '${GO_BIN} mod edit'." >&2
+		echo "ERROR: Could not parse '${main_label}:${mod_file}' with '${GO_BIN} mod edit'." >&2
 		return 2
 	}
 	GOWORK=off "$GO_BIN" mod edit -print "$head_mod" > "$head_printed" || {
@@ -242,7 +376,7 @@ check_gomod_regressions() {
 			}
 			exit (regressions > 0 ? 1 : 0)
 		}
-	' "$main_printed" "$head_printed" "$main_ref" "$mod_file" || awk_rc=$?
+	' "$main_printed" "$head_printed" "$main_label" "$mod_file" || awk_rc=$?
 	return "$awk_rc"
 }
 
@@ -314,43 +448,56 @@ if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
 fi
 echo "Branch '${EXPECTED_BRANCH}' is clean and matches '${EXPECTED_REF}' (${LOCAL_SHA:0:7})."
 
-# 3. For prerelease on next, require full history and all main maintenance commits & go.mod updates synced.
+# 3. For prerelease on next, require full history and all main maintenance commits & go.mod updates synced
+#    against the single captured MAIN_START_SHA revision.
 if [[ "$MODE" == "prerelease" ]]; then
 	is_shallow="$(git rev-parse --is-shallow-repository)" || fail "Could not determine whether repository is shallow."
 	if [[ "$is_shallow" == "true" ]]; then
 		fail "Repository is shallow; run 'git fetch --unshallow' before 'make prerelease'."
 	fi
 
-	step "Checking for unsynced commits on ${MAIN_REF} missing from ${NEXT_BRANCH}"
-	unsynced="$(find_unsynced_commits HEAD "$MAIN_REF" "$MAIN_RELEASE_REGEX")"
-	if [[ -n "$unsynced" ]]; then
-		echo "Found commits on ${MAIN_REF} not yet cherry-picked onto ${NEXT_BRANCH}:" >&2
-		echo "$unsynced" | sed 's/^/  /' >&2
-		shas="$(echo "$unsynced" | awk '{ printf "%s ", substr($1, 1, 7) }' | sed 's/ $//')"
-		echo "" >&2
-		echo "Sync them with:" >&2
-		echo "  git cherry-pick -x ${shas}" >&2
+	step "Checking for unsynced commits on ${MAIN_REF} (${MAIN_START_SHA:0:7}) missing from ${NEXT_BRANCH}"
+	unsynced="$(find_unsynced_commits "$LOCAL_SHA" "$MAIN_START_SHA" "$MAIN_RELEASE_REGEX")"
+	unsynced_merges="$(find_unsynced_merges "$LOCAL_SHA" "$MAIN_START_SHA" "$MAIN_RELEASE_REGEX")"
+	if [[ -n "$unsynced" || -n "$unsynced_merges" ]]; then
+		if [[ -n "$unsynced" ]]; then
+			echo "Found commits on ${MAIN_REF} (${MAIN_START_SHA:0:7}) not yet cherry-picked onto ${NEXT_BRANCH}:" >&2
+			echo "$unsynced" | sed 's/^/  /' >&2
+			shas="$(echo "$unsynced" | awk '{ printf "%s ", substr($1, 1, 7) }' | sed 's/ $//')"
+			echo "" >&2
+			echo "Sync them with:" >&2
+			echo "  git cherry-pick -x ${shas}" >&2
+		fi
+		if [[ -n "$unsynced_merges" ]]; then
+			if [[ -n "$unsynced" ]]; then
+				echo "" >&2
+			fi
+			echo "Found merge commits on ${MAIN_REF} (${MAIN_START_SHA:0:7}) with merge-only changes not acknowledged on ${NEXT_BRANCH}:" >&2
+			echo "$unsynced_merges" | sed 's/^/  /' >&2
+			echo "" >&2
+			echo "Inspect with 'git show --cc <sha>' and sync with 'git cherry-pick -x -m 1 <sha>' if needed." >&2
+		fi
 		exit 1
 	fi
-	echo "All non-release commits from ${MAIN_REF} are present on ${NEXT_BRANCH}."
+	echo "All non-release commits (and merge-only changes) from ${MAIN_REF} (${MAIN_START_SHA:0:7}) are present on ${NEXT_BRANCH}."
 
-	step "Checking go.mod versions against ${MAIN_REF}"
+	step "Checking go.mod versions against ${MAIN_REF} (${MAIN_START_SHA:0:7})"
 	all_regressions=""
 	for mod_file in "${GO_MOD_FILES[@]}"; do
 		reg_status=0
-		regressions="$(check_gomod_regressions "$MAIN_REF" "$mod_file")" || reg_status=$?
+		regressions="$(check_gomod_regressions "$MAIN_START_SHA" "$LOCAL_SHA" "$mod_file" "$MAIN_REF")" || reg_status=$?
 		if [[ "$reg_status" -eq 1 ]]; then
 			all_regressions+="${regressions}"$'\n'
 		elif [[ "$reg_status" -ne 0 ]]; then
-			fail "Could not compare ${mod_file} against ${MAIN_REF}."
+			fail "Could not compare ${mod_file} against ${MAIN_REF} (${MAIN_START_SHA:0:7})."
 		fi
 	done
 	if [[ -n "$all_regressions" ]]; then
-		echo "Dependencies on ${MAIN_REF} are newer than on ${NEXT_BRANCH}:" >&2
+		echo "Dependencies on ${MAIN_REF} (${MAIN_START_SHA:0:7}) are newer than on ${NEXT_BRANCH}:" >&2
 		printf '%s' "$all_regressions" >&2
 		fail "Sync go.mod updates from ${MAIN_REF} before cutting a prerelease."
 	fi
-	echo "All go.mod files are at or ahead of ${MAIN_REF}."
+	echo "All go.mod files are at or ahead of ${MAIN_REF} (${MAIN_START_SHA:0:7})."
 fi
 
 # 4. Run quality, cross-OS/no-CGO build, and vulnerability gates.
@@ -390,28 +537,41 @@ if [[ "$MODE" == "release" ]]; then
 	if ! git rev-parse --verify --quiet "$NEXT_REF" >/dev/null; then
 		warn "Remote ref '${NEXT_REF}' not found locally; skipping cross-branch sync audit."
 	else
+		NEXT_START_SHA="$(git rev-parse "$NEXT_REF")"
 		is_shallow="$(git rev-parse --is-shallow-repository 2>/dev/null || true)"
 		if [[ "$is_shallow" == "true" ]]; then
 			warn "Repository is shallow; cross-branch sync audit may omit older commits."
 		fi
 
-		if main_only="$(find_unsynced_commits "$NEXT_REF" "$MAIN_REF" "$MAIN_RELEASE_REGEX")"; then
+		if main_only="$(find_unsynced_commits "$NEXT_START_SHA" "$MAIN_START_SHA" "$MAIN_RELEASE_REGEX")" \
+			&& main_only_merges="$(find_unsynced_merges "$NEXT_START_SHA" "$MAIN_START_SHA" "$MAIN_RELEASE_REGEX")"; then
 			if [[ -n "$main_only" ]]; then
-				warn "Commits on ${MAIN_REF} not yet cherry-picked onto ${NEXT_REF}:"
+				warn "Commits on ${MAIN_REF} (${MAIN_START_SHA:0:7}) not yet cherry-picked onto ${NEXT_REF} (${NEXT_START_SHA:0:7}):"
 				echo "$main_only" | sed 's/^/  /' >&2
-			else
-				echo "No unsynced ${MAIN_BRANCH} commits missing from ${NEXT_BRANCH}."
+			fi
+			if [[ -n "$main_only_merges" ]]; then
+				warn "Merge commits on ${MAIN_REF} (${MAIN_START_SHA:0:7}) with merge-only changes not acknowledged on ${NEXT_REF} (${NEXT_START_SHA:0:7}):"
+				echo "$main_only_merges" | sed 's/^/  /' >&2
+			fi
+			if [[ -z "$main_only" && -z "$main_only_merges" ]]; then
+				echo "No unsynced ${MAIN_BRANCH} commits or merge-only changes missing from ${NEXT_BRANCH}."
 			fi
 		else
 			warn "Could not audit commits on ${MAIN_REF} missing from ${NEXT_REF} (e.g., shallow history)."
 		fi
 
-		if next_only="$(find_unsynced_commits "$MAIN_REF" "$NEXT_REF" "$NEXT_RELEASE_REGEX")"; then
+		if next_only="$(find_unsynced_commits "$MAIN_START_SHA" "$NEXT_START_SHA" "$NEXT_RELEASE_REGEX")" \
+			&& next_only_merges="$(find_unsynced_merges "$MAIN_START_SHA" "$NEXT_START_SHA" "$NEXT_RELEASE_REGEX")"; then
 			if [[ -n "$next_only" ]]; then
-				echo "Commits on ${NEXT_REF} ahead of ${MAIN_REF} (pending promotion):"
+				echo "Commits on ${NEXT_REF} (${NEXT_START_SHA:0:7}) ahead of ${MAIN_REF} (${MAIN_START_SHA:0:7}) (pending promotion):"
 				echo "$next_only" | sed 's/^/  /'
-			else
-				echo "No unpromoted commits on ${NEXT_REF}."
+			fi
+			if [[ -n "$next_only_merges" ]]; then
+				echo "Merge commits on ${NEXT_REF} (${NEXT_START_SHA:0:7}) with merge-only changes ahead of ${MAIN_REF} (${MAIN_START_SHA:0:7}):"
+				echo "$next_only_merges" | sed 's/^/  /'
+			fi
+			if [[ -z "$next_only" && -z "$next_only_merges" ]]; then
+				echo "No unpromoted commits or merge-only changes on ${NEXT_REF}."
 			fi
 		else
 			warn "Could not audit commits on ${NEXT_REF} ahead of ${MAIN_REF} (e.g., shallow history)."

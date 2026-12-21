@@ -38,8 +38,16 @@ validate: pre-commit vet mod-check lint ## Apply pre-commit fixes/formatting, th
 .PHONY: clean
 clean: ## Remove generated test and coverage artifacts
 	rm -f -- "$(COVERPROFILE)" coverage.txt
-	@for mod in $(SUBMODULES); do \
-		rm -f -- "$$mod/$(COVERPROFILE)" "$$mod/coverage.txt"; \
+	@cov_dir=$$(dirname -- "$(COVERPROFILE)"); \
+	cov_file=$$(basename -- "$(COVERPROFILE)"); \
+	for mod in $(SUBMODULES); do \
+		rm -f -- "$$mod/coverage.txt"; \
+		if [[ "$(COVERPROFILE)" == */* ]]; then \
+			slug="$${mod//\//_}"; \
+			rm -f -- "$${cov_dir%/}/$${slug}-$${cov_file}"; \
+		else \
+			rm -f -- "$$mod/$(COVERPROFILE)"; \
+		fi; \
 	done
 
 ##@ Pre-commit (Mutating)
@@ -108,17 +116,29 @@ lint: ## Run golangci-lint linters configured in .golangci.yml
 
 .PHONY: test
 test: ## Run Ginkgo test suites with race detector and exact 100% statement coverage
-	@rm -f -- "$(COVERPROFILE)"
-	$(GINKGO) run $(GINKGO_FLAGS) --skip-package=pkg/contrib/otel --coverprofile="$(COVERPROFILE)" ./...
-	@test -f "$(COVERPROFILE)" || { echo "Error: $(COVERPROFILE) was not generated" >&2; exit 1; }
-	@awk -f scripts/check-coverage.awk "$(COVERPROFILE)" >&2
-	@for mod in $(SUBMODULES); do \
-		cov="$$mod/$(COVERPROFILE)"; \
-		if [[ "$(COVERPROFILE)" == /* ]]; then cov="$(COVERPROFILE)"; fi; \
-		rm -f -- "$$cov"; \
-		(cd "$$mod" && $(GINKGO) run $(GINKGO_FLAGS) --coverprofile="$(COVERPROFILE)" ./...); \
-		test -f "$$cov" || { echo "Error: $$cov was not generated" >&2; exit 1; }; \
-		awk -f scripts/check-coverage.awk "$$cov" >&2; \
+	@cov_dir=$$(dirname -- "$(COVERPROFILE)"); \
+	cov_file=$$(basename -- "$(COVERPROFILE)"); \
+	mkdir -p -- "$$cov_dir"; \
+	abs_cov_dir=$$(cd -- "$$cov_dir" && pwd); \
+	rm -f -- "$(COVERPROFILE)"; \
+	$(GINKGO) run $(GINKGO_FLAGS) --skip-package=pkg/contrib/otel --output-dir="$$abs_cov_dir" --coverprofile="$$cov_file" ./...; \
+	test -f "$(COVERPROFILE)" || { echo "Error: $(COVERPROFILE) was not generated" >&2; exit 1; }; \
+	awk -f scripts/check-coverage.awk "$(COVERPROFILE)" >&2; \
+	for mod in $(SUBMODULES); do \
+		if [[ "$(COVERPROFILE)" == */* ]]; then \
+			slug="$${mod//\//_}"; \
+			mod_out_dir="$$abs_cov_dir"; \
+			mod_cov_file="$${slug}-$${cov_file}"; \
+			mod_cov="$${abs_cov_dir%/}/$${mod_cov_file}"; \
+		else \
+			mod_out_dir="."; \
+			mod_cov_file="$$cov_file"; \
+			mod_cov="$$mod/$$cov_file"; \
+		fi; \
+		rm -f -- "$$mod_cov"; \
+		(cd "$$mod" && $(GINKGO) run $(GINKGO_FLAGS) --output-dir="$$mod_out_dir" --coverprofile="$$mod_cov_file" ./...); \
+		test -f "$$mod_cov" || { echo "Error: $$mod_cov was not generated" >&2; exit 1; }; \
+		awk -f scripts/check-coverage.awk "$$mod_cov" >&2; \
 	done
 
 .PHONY: build-check
@@ -157,22 +177,40 @@ release: ## Preflight checks before cutting a stable release on main (branch sta
 
 .PHONY: coverage
 coverage: ## Display per-function and total coverage report (regenerates if stale)
-	@if [ ! -f "$(COVERPROFILE)" ] || [ -n "$$(find . -path './.git' -prune -o -path './docs' -prune -o -path './pkg/contrib/otel' -prune -o -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -newer "$(COVERPROFILE)" -print -quit)" ]; then \
+	@cov_dir=$$(dirname -- "$(COVERPROFILE)"); \
+	cov_file=$$(basename -- "$(COVERPROFILE)"); \
+	if [ ! -f "$(COVERPROFILE)" ] || [ -n "$$(find . -path './.git' -prune -o -path './docs' -prune -o -path './pkg/contrib/otel' -prune -o -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -newer "$(COVERPROFILE)" -print -quit)" ]; then \
 		echo "Generating fresh $(COVERPROFILE)..." >&2; \
+		mkdir -p -- "$$cov_dir"; \
+		abs_cov_dir=$$(cd -- "$$cov_dir" && pwd); \
 		rm -f -- "$(COVERPROFILE)"; \
-		$(GINKGO) run --skip-package=pkg/contrib/otel --coverprofile="$(COVERPROFILE)" ./...; \
+		$(GINKGO) run --skip-package=pkg/contrib/otel --output-dir="$$abs_cov_dir" --coverprofile="$$cov_file" ./...; \
 	fi
 	$(GO) tool cover -func="$(COVERPROFILE)"
-	@for mod in $(SUBMODULES); do \
-		cov="$$mod/$(COVERPROFILE)"; \
-		if [[ "$(COVERPROFILE)" == /* ]]; then cov="$(COVERPROFILE)"; fi; \
-		if [ ! -f "$$cov" ] || [ -n "$$(find "$$mod" -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -newer "$$cov" -print -quit)" ]; then \
-			echo "Generating fresh $$cov..." >&2; \
-			rm -f -- "$$cov"; \
-			(cd "$$mod" && $(GINKGO) run --coverprofile="$(COVERPROFILE)" ./...); \
+	@cov_dir=$$(dirname -- "$(COVERPROFILE)"); \
+	cov_file=$$(basename -- "$(COVERPROFILE)"); \
+	for mod in $(SUBMODULES); do \
+		if [[ "$(COVERPROFILE)" == */* ]]; then \
+			mkdir -p -- "$$cov_dir"; \
+			abs_cov_dir=$$(cd -- "$$cov_dir" && pwd); \
+			slug="$${mod//\//_}"; \
+			mod_out_dir="$$abs_cov_dir"; \
+			mod_cov_file="$${slug}-$${cov_file}"; \
+			mod_cov="$${abs_cov_dir%/}/$${mod_cov_file}"; \
+			mod_cov_arg="$$mod_cov"; \
+		else \
+			mod_out_dir="."; \
+			mod_cov_file="$$cov_file"; \
+			mod_cov="$$mod/$$cov_file"; \
+			mod_cov_arg="$$cov_file"; \
+		fi; \
+		if [ ! -f "$$mod_cov" ] || [ -n "$$(find "$$mod" -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -newer "$$mod_cov" -print -quit)" ]; then \
+			echo "Generating fresh $$mod_cov..." >&2; \
+			rm -f -- "$$mod_cov"; \
+			(cd "$$mod" && $(GINKGO) run --output-dir="$$mod_out_dir" --coverprofile="$$mod_cov_file" ./...); \
 		fi; \
 		echo "" && echo "=== $$mod ==="; \
-		(cd "$$mod" && $(GO) tool cover -func="$(COVERPROFILE)"); \
+		(cd "$$mod" && $(GO) tool cover -func="$$mod_cov_arg"); \
 	done
 
 .PHONY: deps-outdated
