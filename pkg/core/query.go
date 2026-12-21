@@ -2,8 +2,10 @@ package core
 
 import (
 	"context"
+	"maps"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -335,7 +337,7 @@ func expectedGormParentSelectDBNames(stmt *gorm.Statement) ([]string, bool) {
 	if stmt.DB != nil && stmt.ReflectValue.IsValid() {
 		queryFields := stmt.QueryFields
 		if !queryFields {
-			//nolint:revive,exhaustive // not needed
+			//nolint:exhaustive // Only struct and slice kinds inspect element/struct type
 			switch stmt.ReflectValue.Kind() {
 			case reflect.Struct:
 				queryFields = stmt.ReflectValue.Type() != stmt.Schema.ModelType
@@ -427,9 +429,7 @@ func gormGeneratedParentSelectCount(stmt *gorm.Statement, sel clause.Select, pre
 func installSelectAliasSync(txDB *gorm.DB) *gorm.DB {
 	tx := txDB.Session(&gorm.Session{})
 	builders := make(map[string]clause.ClauseBuilder, len(tx.ClauseBuilders)+1)
-	for k, v := range tx.ClauseBuilders {
-		builders[k] = v
-	}
+	maps.Copy(builders, tx.ClauseBuilders)
 	prevSelect := builders["SELECT"]
 	builders["SELECT"] = buildSelectClauseBuilder(prevSelect)
 	tx.ClauseBuilders = builders
@@ -963,8 +963,8 @@ func extractReorderedClause(expr clause.Expression) (clause.Expression, bool) {
 	if !ok {
 		return nil, false
 	}
-	for i := len(ob.Columns) - 1; i >= 0; i-- {
-		if ob.Columns[i].Reorder {
+	for i, v := range slices.Backward(ob.Columns) {
+		if v.Reorder {
 			ob.Columns = ob.Columns[i:]
 			return ob, true
 		}
@@ -1222,7 +1222,6 @@ func extractChildQueryClauses(stmtCtx context.Context, db *gorm.DB, s *schema.Sc
 			continue
 		}
 		if name == "WHERE" && c.Builder == nil && !decorated {
-			//nolint:revive // not needed
 			switch expr := c.Expression.(type) {
 			case clause.Where:
 				if len(expr.Exprs) > 0 {

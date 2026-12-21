@@ -1,5 +1,7 @@
 # BeamFoundry Rays ORM ⛁
 
+⚠️ Release 0.4.1 is the last version of this project before being renamed "rays-data-gorm".
+
 [![beamfoundry](https://rays.bfdy.dev/rays-orm/rays-orm-bfdy.jpeg)](https://rays.bfdy.dev/rays-orm/)
 
 [![Go Version](https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat&logo=go)](https://golang.org)
