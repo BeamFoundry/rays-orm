@@ -2,6 +2,7 @@ SHELL := /usr/bin/env bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
+unexport CDPATH
 
 GO                  ?= go
 GOLANGCI_LINT       ?= golangci-lint
@@ -119,7 +120,7 @@ test: ## Run Ginkgo test suites with race detector and exact 100% statement cove
 	@cov_dir=$$(dirname -- "$(COVERPROFILE)"); \
 	cov_file=$$(basename -- "$(COVERPROFILE)"); \
 	mkdir -p -- "$$cov_dir"; \
-	abs_cov_dir=$$(cd -- "$$cov_dir" && pwd); \
+	abs_cov_dir=$$(CDPATH= cd -- "$$cov_dir" && pwd); \
 	rm -f -- "$(COVERPROFILE)"; \
 	$(GINKGO) run $(GINKGO_FLAGS) --skip-package=pkg/contrib/otel --output-dir="$$abs_cov_dir" --coverprofile="$$cov_file" ./...; \
 	test -f "$(COVERPROFILE)" || { echo "Error: $(COVERPROFILE) was not generated" >&2; exit 1; }; \
@@ -182,7 +183,7 @@ coverage: ## Display per-function and total coverage report (regenerates if stal
 	if [ ! -f "$(COVERPROFILE)" ] || [ -n "$$(find . -path './.git' -prune -o -path './docs' -prune -o -path './pkg/contrib/otel' -prune -o -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -newer "$(COVERPROFILE)" -print -quit)" ]; then \
 		echo "Generating fresh $(COVERPROFILE)..." >&2; \
 		mkdir -p -- "$$cov_dir"; \
-		abs_cov_dir=$$(cd -- "$$cov_dir" && pwd); \
+		abs_cov_dir=$$(CDPATH= cd -- "$$cov_dir" && pwd); \
 		rm -f -- "$(COVERPROFILE)"; \
 		$(GINKGO) run --skip-package=pkg/contrib/otel --output-dir="$$abs_cov_dir" --coverprofile="$$cov_file" ./...; \
 	fi
@@ -192,7 +193,7 @@ coverage: ## Display per-function and total coverage report (regenerates if stal
 	for mod in $(SUBMODULES); do \
 		if [[ "$(COVERPROFILE)" == */* ]]; then \
 			mkdir -p -- "$$cov_dir"; \
-			abs_cov_dir=$$(cd -- "$$cov_dir" && pwd); \
+			abs_cov_dir=$$(CDPATH= cd -- "$$cov_dir" && pwd); \
 			slug="$${mod//\//_}"; \
 			mod_out_dir="$$abs_cov_dir"; \
 			mod_cov_file="$${slug}-$${cov_file}"; \

@@ -144,9 +144,72 @@ sha_in_list() {
 	return 1
 }
 
+# Expand acknowledged cherry-pick SHAs: include every directly acknowledged SHA
+# from target plus, for any acknowledged merge commit M in target..source, all
+# commits in M^1..M (the exact commit set applied by `git cherry-pick -x -m 1 M`).
+expand_acknowledged_shas() {
+	local target_ref="$1"
+	local source_ref="$2"
+	local merge_base="$3"
+
+	local picked_shas
+	picked_shas="$(extract_cherry_picked_shas "$merge_base" "$target_ref")" || return 1
+	if [[ -z "$picked_shas" ]]; then
+		return 0
+	fi
+
+	printf '%s\n' "$picked_shas"
+
+	local merges_out
+	merges_out="$(git rev-list --merges "${target_ref}..${source_ref}")" || {
+		echo "ERROR: 'git rev-list --merges ${target_ref}..${source_ref}' failed." >&2
+		return 1
+	}
+
+	local m
+	while IFS= read -r m; do
+		[[ -n "$m" ]] || continue
+		if sha_in_list "$m" "$picked_shas"; then
+			git rev-list "${m}^1..${m}" || {
+				echo "ERROR: 'git rev-list ${m}^1..${m}' failed." >&2
+				return 1
+			}
+		fi
+	done <<< "$merges_out"
+}
+
+# Print paths changed by a merge commit relative to an automatic remerge.
+# Uses `git show --remerge-diff` for 2-parent merges (excluding clean automatic
+# same-file merges while detecting conflict resolutions and manual/evil edits),
+# falling back to `git diff-tree --cc` for octopus merges (>2 parents).
+merge_resolution_files() {
+	local sha="$1"
+	local parents_line
+	parents_line="$(git rev-list --parents -n 1 "$sha")" || {
+		echo "ERROR: 'git rev-list --parents' failed for merge commit '${sha}'." >&2
+		return 1
+	}
+
+	local -a parts
+	read -r -a parts <<< "$parents_line"
+	if (( ${#parts[@]} > 3 )); then
+		git diff-tree --cc --no-commit-id -r --name-only "$sha" | sed '/^[[:space:]]*$/d' || {
+			echo "ERROR: 'git diff-tree --cc' failed for octopus merge commit '${sha}'." >&2
+			return 1
+		}
+		return 0
+	fi
+
+	git show --remerge-diff --format= --name-only "$sha" | sed '/^[[:space:]]*$/d' || {
+		echo "ERROR: 'git show --remerge-diff' failed for merge commit '${sha}'." >&2
+		return 1
+	}
+}
+
 # Print "<sha> <subject>" lines for non-merge commits in target..source that are
 # not yet present in target (matching both git cherry patch-IDs and verified
-# `git cherry-pick -x` footer SHAs), excluding commits whose subject matches
+# `git cherry-pick -x` footer SHAs, including commits covered by an acknowledged
+# mainline merge cherry-pick), excluding commits whose subject matches
 # ignore_regex.
 find_unsynced_commits() {
 	local target_ref="$1"
@@ -159,8 +222,8 @@ find_unsynced_commits() {
 		return 1
 	}
 
-	local picked_shas
-	picked_shas="$(extract_cherry_picked_shas "$merge_base" "$target_ref")" || return 1
+	local acknowledged_shas
+	acknowledged_shas="$(expand_acknowledged_shas "$target_ref" "$source_ref" "$merge_base")" || return 1
 
 	local cherry_out
 	cherry_out="$(git cherry -v "$target_ref" "$source_ref")" || {
@@ -186,8 +249,9 @@ find_unsynced_commits() {
 			continue
 		fi
 
-		# Skip commits explicitly synced via `git cherry-pick -x`.
-		if sha_in_list "$sha" "$picked_shas"; then
+		# Skip commits explicitly synced via `git cherry-pick -x` (or covered by
+		# an acknowledged mainline merge cherry-pick).
+		if sha_in_list "$sha" "$acknowledged_shas"; then
 			continue
 		fi
 
@@ -196,9 +260,9 @@ find_unsynced_commits() {
 }
 
 # Print "<sha> <subject>" lines for merge commits in target..source that carry
-# merge-only changes (non-empty `git diff-tree --cc` combined diff beyond their
-# parents) and are not acknowledged in target via a `git cherry-pick -x` footer,
-# excluding commits whose subject matches ignore_regex.
+# merge-only / conflict-resolution changes (detected via `--remerge-diff`) and
+# are not acknowledged in target via a `git cherry-pick -x` footer, excluding
+# commits whose subject matches ignore_regex.
 find_unsynced_merges() {
 	local target_ref="$1"
 	local source_ref="$2"
@@ -210,8 +274,8 @@ find_unsynced_merges() {
 		return 1
 	}
 
-	local picked_shas
-	picked_shas="$(extract_cherry_picked_shas "$merge_base" "$target_ref")" || return 1
+	local acknowledged_shas
+	acknowledged_shas="$(expand_acknowledged_shas "$target_ref" "$source_ref" "$merge_base")" || return 1
 
 	local merges_out
 	merges_out="$(git rev-list --merges --reverse "${target_ref}..${source_ref}")" || {
@@ -219,15 +283,12 @@ find_unsynced_merges() {
 		return 1
 	}
 
-	local sha cc_files subject
+	local sha res_files subject
 	while IFS= read -r sha; do
 		[[ -n "$sha" ]] || continue
 
-		cc_files="$(git diff-tree --cc --no-commit-id -r --name-only "$sha")" || {
-			echo "ERROR: 'git diff-tree --cc' failed for merge commit '${sha}'." >&2
-			return 1
-		}
-		if [[ -z "$cc_files" ]]; then
+		res_files="$(merge_resolution_files "$sha")" || return 1
+		if [[ -z "$res_files" ]]; then
 			continue
 		fi
 
@@ -240,7 +301,7 @@ find_unsynced_merges() {
 			continue
 		fi
 
-		if sha_in_list "$sha" "$picked_shas"; then
+		if sha_in_list "$sha" "$acknowledged_shas"; then
 			continue
 		fi
 
@@ -475,7 +536,7 @@ if [[ "$MODE" == "prerelease" ]]; then
 			echo "Found merge commits on ${MAIN_REF} (${MAIN_START_SHA:0:7}) with merge-only changes not acknowledged on ${NEXT_BRANCH}:" >&2
 			echo "$unsynced_merges" | sed 's/^/  /' >&2
 			echo "" >&2
-			echo "Inspect with 'git show --cc <sha>' and sync with 'git cherry-pick -x -m 1 <sha>' if needed." >&2
+			echo "Inspect with 'git show --remerge-diff <sha>' and sync with 'git cherry-pick -x -m 1 <sha>' if needed." >&2
 		fi
 		exit 1
 	fi
@@ -534,10 +595,9 @@ fi
 
 if [[ "$MODE" == "release" ]]; then
 	step "Dual-branch sync audit (${MAIN_REF} <-> ${NEXT_REF}, informative)"
-	if ! git rev-parse --verify --quiet "$NEXT_REF" >/dev/null; then
+	if ! NEXT_START_SHA="$(git rev-parse --verify --quiet "$NEXT_REF" 2>/dev/null)"; then
 		warn "Remote ref '${NEXT_REF}' not found locally; skipping cross-branch sync audit."
 	else
-		NEXT_START_SHA="$(git rev-parse "$NEXT_REF")"
 		is_shallow="$(git rev-parse --is-shallow-repository 2>/dev/null || true)"
 		if [[ "$is_shallow" == "true" ]]; then
 			warn "Repository is shallow; cross-branch sync audit may omit older commits."
