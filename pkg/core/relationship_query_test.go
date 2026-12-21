@@ -653,10 +653,6 @@ type CustomPKParentRepository struct {
 	findAllByNameLikeOrderByChildLeafRowIDAsc func(string) []CustomPKParent
 }
 
-func ptrStr(s string) *string {
-	return &s
-}
-
 var _ = Describe("Relationship & Schema-Backed Queries", func() {
 	var (
 		db           *gorm.DB
@@ -725,11 +721,11 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 		alice = &Customer{
 			Name:      "Alice",
 			Code:      "C-ALICE",
-			Nickname:  ptrStr("ali"),
+			Nickname:  new("ali"),
 			Transient: "ignored",
 			Billing:   BillingInfo{ZipCode: "B-100", City: "Paris"},
 			CompanyID: &acme.ID,
-			Address:   PrimaryAddress{City: "Paris", ZipCode: "75001", Country: "FR", Label: ptrStr("home")},
+			Address:   PrimaryAddress{City: "Paris", ZipCode: "75001", Country: "FR", Label: new("home")},
 			Addresses: []Address{
 				{City: "Paris", ZipCode: "75001", Country: "FR"},
 				{City: "Lyon", ZipCode: "69001", Country: "FR"},
@@ -781,7 +777,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			Code:      "C-CAROL",
 			Billing:   BillingInfo{ZipCode: "B-300", City: "Munich"},
 			CompanyID: &acme.ID,
-			Address:   PrimaryAddress{City: "Paris", ZipCode: "75008", Country: "FR", Label: ptrStr("work")},
+			Address:   PrimaryAddress{City: "Paris", ZipCode: "75008", Country: "FR", Label: new("work")},
 			Addresses: []Address{
 				{City: "Munich", ZipCode: "80331", Country: "DE"},
 			},
@@ -1306,7 +1302,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 
 			// Nullable pointer field accepts both value and pointer signatures
 			Expect(customerRepo.findAnyByNickname("ali")).To(HaveLen(1))
-			Expect(customerRepo.findByNickname(ptrStr("ali")).Name).To(Equal("Alice"))
+			Expect(customerRepo.findByNickname(new("ali")).Name).To(Equal("Alice"))
 
 			// Ignored gorm:"-" fields and invalid signatures rejected at PostConstruct
 			Expect(customerRepo.findBadByTransient).To(BeNil())
@@ -1579,7 +1575,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			Expect(rowsCurrent[0].Name).To(Equal("Carol"))
 
 			// Destination struct with a populated primary key under nested aliased FROM must qualify the PK predicate with alias "u"!
-			destWithPK := Customer{Model: gorm.Model{ID: aliceQF.ID}}
+			destWithPK := Customer{ID: aliceQF.ID}
 			Expect(repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
 				Scopes(func(d *gorm.DB) *gorm.DB {
 					return d.Scopes(func(d2 *gorm.DB) *gorm.DB {
@@ -1590,7 +1586,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 			Expect(destWithPK.Name).To(Equal("Alice"))
 
 			// Explicitly qualified caller predicate on customers.id must NOT be rewritten to alias "u".
-			callerPredDest := Customer{Model: gorm.Model{ID: aliceQF.ID}}
+			callerPredDest := Customer{ID: aliceQF.ID}
 			dryStmt := repo.queryAllByNameLikeOrderByAddressZipCodeDesc("%").
 				Session(&gorm.Session{DryRun: true}).
 				Where(clause.Eq{Column: clause.Column{Table: "customers", Name: "id"}, Value: aliceQF.ID}).

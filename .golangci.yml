@@ -90,7 +90,6 @@ linters:
       forbid:
         - pattern: ^print(ln)?$
         - pattern: ^fmt\.Print(f|ln)?$
-        - pattern: ^http\.Default(Client|ServeMux|Transport)$
       analyze-types: true
     goconst:
       numbers: true
@@ -163,6 +162,9 @@ linters:
           arguments:
             - make
           disabled: true
+        - name: enforce-switch-style
+          disabled: false
+          arguments: ["allowNoDefault"]
         - name: exported
           disabled: true
         - name: file-header
@@ -247,8 +249,6 @@ linters:
     wrapcheck:
       ignore-package-globs:
         - github.com/BeamFoundry/*
-        - github.com/gofiber/fiber/*
-        - github.com/valyala/fasthttp
   exclusions:
     generated: lax
     rules:
@@ -291,8 +291,10 @@ formatters:
         - dot
       custom-order: true
     gofumpt:
-      module-path: github.com/gofiber/fiber
-      extra-rules: true
+      module-path: github.com/BeamFoundry/rays-orm
+      extra:
+        group-params: true
+        clothe-returns: false
   exclusions:
     generated: lax
     paths:
