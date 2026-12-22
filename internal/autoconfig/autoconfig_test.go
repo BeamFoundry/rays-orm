@@ -1,11 +1,14 @@
 package autoconfig_test
 
 import (
+	"bytes"
+	"context"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 
 	_ "github.com/BeamFoundry/rays"
 	. "github.com/BeamFoundry/rays/pkg/core"
@@ -62,5 +65,32 @@ var _ = Describe("GormConfiguration", func() {
 
 		tx := GetBeamScopedInstance[GormTransactional]()
 		Expect(tx).To(BeAssignableToTypeOf(&customGormTransactional{}))
+	})
+
+	It("routes gormlogger.Default through Rays LoggerForPackage(gorm.io/gorm)", func() {
+		var buf bytes.Buffer
+		GetLogger().SetOutput(&buf)
+		DeferCleanup(func() {
+			GetLogger().SetOutput(GinkgoWriter)
+		})
+
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"level": "DEBUG",
+			"color": "OFF",
+			"loggers": map[string]any{
+				"gorm.io/gorm": "ERROR",
+			},
+		}, "rays.logging")).NotTo(HaveOccurred())
+
+		AddBeamFor(&stubDBConfig{})
+		GetContainer().EnableScanning()
+		Expect(GetContainer().Initialize()).To(Succeed())
+
+		gormlogger.Default.Warn(context.Background(), "suppressed gorm warning")
+		gormlogger.Default.Error(context.Background(), "visible gorm error")
+
+		out := buf.String()
+		Expect(out).NotTo(ContainSubstring("suppressed gorm warning"))
+		Expect(out).To(ContainSubstring("visible gorm error"))
 	})
 })

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"time"
 
-	sloggorm "github.com/orandin/slog-gorm"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -668,11 +667,7 @@ var _ = Describe("Relationship & Schema-Backed Queries", func() {
 	BeforeEach(func() {
 		GetContainer().Reset()
 
-		db = openManagedSQLiteDB(&gorm.Config{
-			Logger: sloggorm.New(
-				sloggorm.WithHandler(GetLogger().Handler()),
-			),
-		})
+		db = openManagedSQLiteDB(nil)
 		Expect(db.AutoMigrate(
 			&Country{},
 			&Company{},

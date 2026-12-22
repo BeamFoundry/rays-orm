@@ -9,6 +9,10 @@
 //	  _ "github.com/BeamFoundry/rays-orm"
 //	)
 //
+// Importing this package registers the default [github.com/BeamFoundry/rays-orm/pkg/core.GormTransactional]
+// auto-configuration and wires GORM's default logger (gorm.io/gorm/logger.Default) to Rays's live
+// package logger under the "gorm.io/gorm" key (configurable via rays.logging.loggers).
+//
 // # Packages
 //
 // This project divides its code between the following packages :

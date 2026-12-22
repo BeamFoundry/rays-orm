@@ -5,26 +5,36 @@ weight: 5
 
 # Logging Integration
 
-The core Rays framework uses a centralized, `slog`-based logging mechanism to ensure structured JSON output
-and trace contexts. GORM, however, has its own internal logging interface.
+The core Rays framework uses a centralized, `slog`-based logging mechanism with configurable handlers, formats,
+colors, and per-package log levels. GORM, however, uses its own `gorm.io/gorm/logger.Interface`.
 
-To maintain observability across your enterprise application, you should bridge GORM's output directly into
-the Rays `Logging` system. This prevents raw database queries from leaking into standard output as unformatted text.
+Rays ORM bridges GORM directly into Rays's `Logging` system **automatically** — preventing raw SQL statements and
+GORM diagnostics from leaking to standard output as unformatted text.
 
-## Bridging GORM to `slog`
+## Automatic Wiring
 
-To unify your logging, we highly recommend using the `slog-gorm` adapter package.
+When you underscore-import `github.com/BeamFoundry/rays-orm` (which initializes `internal/autoconfig`), Rays ORM
+automatically configures GORM's package-level default logger during package initialization:
 
-### 📦 Installation
-
-```bash
-go get github.com/orandin/slog-gorm
+```go
+gormlogger.Default = sloggorm.New(
+    sloggorm.WithHandler(
+        rays.ApplicationContext().LoggerForPackage("gorm.io/gorm").Handler(),
+    ),
+)
 ```
 
-### Example: Configured Database Beam
+Because `LoggerForPackage("gorm.io/gorm")` returns a live proxy-backed `Logging` instance:
 
-Simply inject the `Logging` interface into your `DBConfig` and pass its underlying `slog` handler to GORM during
-initialization.
+* **Zero boilerplate in `DBConfig`:** Any `gorm.Open(..., &gorm.Config{})` without an explicit `Logger` automatically
+  uses the Rays-bridged `slog-gorm` logger.
+* **Covers GORM internals too:** Global `gorm.io/gorm/logger.Default` calls (such as `schema.Parse` diagnostics) are
+  also formatted and routed through Rays.
+* **Live reconfiguration:** When the container boots, resets, or applies handler wrappers (such as OpenTelemetry log
+  bridges via `WrapLoggingHandler`), GORM's logger automatically picks up the configured handler, format, color, source
+  location, output writer, and log level.
+* **Clean test output:** In Ginkgo test suites using `github.com/BeamFoundry/rays/pkg/testing`, GORM output is
+  automatically directed to `GinkgoWriter` without setting `Logger` in each test's `gorm.Config{}`.
 
 ```go
 package config
@@ -32,7 +42,6 @@ package config
 import (
     "gorm.io/driver/sqlite"
     "gorm.io/gorm"
-    slogGorm "github.com/orandin/slog-gorm"
 
     . "github.com/BeamFoundry/rays/pkg/core"
     . "github.com/BeamFoundry/rays/pkg/lang"
@@ -40,27 +49,96 @@ import (
 
 type DBConfig struct {
     Configuration
-    logger Logging `@:"Inject"`
 }
 
-// Provides the raw *gorm.DB Beam to the container
+// No manual Logger configuration needed: gorm.Config{} uses Rays's "gorm.io/gorm" logger automatically
 func (this *DBConfig) DB() (*gorm.DB, Error) {
-
-    // Open the database connection and inject the bridged logger
-    if db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
-        Logger: slogGorm.New(
-            slogGorm.WithHandler(this.logger.Handler()),
-        ),
-    }); err == nil {
+    if db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{}); err == nil {
         return db, nil
     } else {
         return nil, NewErrorFrom(err)
     }
 }
 
-// Register as a Stereotype
 var _, _ = any(&DBConfig{}).(Stereotype)
 ```
 
-With this setup, all GORM database queries, slow query warnings, and SQL errors will be formatted and routed
-through your central Rays logging infrastructure!
+> By default, `slog-gorm` ignores `gorm.ErrRecordNotFound`, logs SQL errors at `ERROR`, slow queries at `WARN`, and
+> traced statements at `INFO`.
+
+## Configuring the GORM Log Level (`gorm.io/gorm`)
+
+Because GORM is registered under the `"gorm.io/gorm"` package key, you can control GORM's log level independently from
+your application's global level in `application.yaml` (or profile-specific files like `application-prod.yaml`) under
+`rays.logging.loggers`:
+
+```yaml
+rays:
+  logging:
+    level: INFO
+    loggers:
+      # Control GORM's log level independently (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)
+      gorm.io/gorm: WARN
+      # Optional: control Rays ORM's own internal logs separately
+      github.com/BeamFoundry/rays-orm/: INFO
+```
+
+Prefix matching with a trailing slash (e.g. `gorm.io/: ERROR`) is also supported by Rays's logger matching rules, with
+exact package keys (`gorm.io/gorm`) taking precedence over broader prefixes.
+
+For example, to silence GORM warnings in production while keeping SQL errors visible:
+
+```yaml
+# config/application-prod.yaml
+rays:
+  logging:
+    loggers:
+      gorm.io/gorm: ERROR
+```
+
+## Customizing `slog-gorm` Options per Database
+
+If you need custom `slog-gorm` options on a specific `*gorm.DB` (such as a custom slow-query threshold, logging
+`ErrRecordNotFound`, or tracing all queries), pass an explicit `Logger` in `gorm.Config`. Inject `Environment` and use
+`LoggerForPackage("gorm.io/gorm")` so the custom logger still respects your `rays.logging.loggers` configuration:
+
+```go
+package config
+
+import (
+    "time"
+
+    sloggorm "github.com/orandin/slog-gorm"
+    "gorm.io/driver/sqlite"
+    "gorm.io/gorm"
+
+    . "github.com/BeamFoundry/rays/pkg/core"
+    . "github.com/BeamFoundry/rays/pkg/lang"
+)
+
+type DBConfig struct {
+    Configuration
+    env Environment `@:"Inject"`
+}
+
+func (this *DBConfig) DB() (*gorm.DB, Error) {
+    gormLog := this.env.LoggerForPackage("gorm.io/gorm")
+
+    db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
+        Logger: sloggorm.New(
+            sloggorm.WithHandler(gormLog.Handler()),
+            sloggorm.WithSlowThreshold(200*time.Millisecond),
+            sloggorm.WithTraceAll(),
+        ),
+    })
+    if err != nil {
+        return nil, NewErrorFrom(err)
+    }
+    return db, nil
+}
+
+var _, _ = any(&DBConfig{}).(Stereotype)
+```
+
+You can also override `gorm.Config{Logger: ...}` with any custom `gorm.io/gorm/logger.Interface` implementation (for
+example, `gormlogger.Discard`) if you want to bypass `slog-gorm` entirely for a given connection.
