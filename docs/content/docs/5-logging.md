@@ -9,20 +9,14 @@ The core Rays framework uses a centralized, `slog`-based logging mechanism with 
 colors, and per-package log levels. GORM, however, uses its own `gorm.io/gorm/logger.Interface`.
 
 Rays ORM bridges GORM directly into Rays's `Logging` system **automatically** — preventing raw SQL statements and
-GORM diagnostics from leaking to standard output as unformatted text.
+GORM diagnostics from leaking to standard output as unformatted text, while keeping sensitive bound SQL parameters
+redacted by default.
 
 ## Automatic Wiring
 
 When you underscore-import `github.com/BeamFoundry/rays-orm` (which initializes `internal/autoconfig`), Rays ORM
-automatically configures GORM's package-level default logger during package initialization:
-
-```go
-gormlogger.Default = sloggorm.New(
-    sloggorm.WithHandler(
-        rays.ApplicationContext().LoggerForPackage("gorm.io/gorm").Handler(),
-    ),
-)
-```
+automatically configures GORM's package-level default logger (`gorm.io/gorm/logger.Default`) using `slog-gorm`
+backed by `rays.ApplicationContext().LoggerForPackage("gorm.io/gorm").Handler()`.
 
 Because `LoggerForPackage("gorm.io/gorm")` returns a live proxy-backed `Logging` instance:
 
@@ -33,6 +27,8 @@ Because `LoggerForPackage("gorm.io/gorm")` returns a live proxy-backed `Logging`
 * **Live reconfiguration:** When the container boots, resets, or applies handler wrappers (such as OpenTelemetry log
   bridges via `WrapLoggingHandler`), GORM's logger automatically picks up the configured handler, format, color, source
   location, output writer, and log level.
+* **Per-session `LogMode` support:** Calling `db.Logger.LogMode(gormlogger.Silent)` suppresses all GORM logs for that
+  session *before* SQL is rendered, and `db.Debug()` (`LogMode(gormlogger.Info)`) enables query tracing for that session.
 * **Clean test output:** In Ginkgo test suites using `github.com/BeamFoundry/rays/pkg/testing`, GORM output is
   automatically directed to `GinkgoWriter` without setting `Logger` in each test's `gorm.Config{}`.
 
@@ -63,16 +59,24 @@ func (this *DBConfig) DB() (*gorm.DB, Error) {
 var _, _ = any(&DBConfig{}).(Stereotype)
 ```
 
-> By default, `slog-gorm` ignores `gorm.ErrRecordNotFound`, logs SQL errors at `ERROR`, slow queries at `WARN`, and
-> traced statements at `INFO`.
+## Configuring GORM Logging (`rays.gorm.logging` & `rays.logging.loggers`)
 
-## Configuring the GORM Log Level (`gorm.io/gorm`)
+GORM logging is controlled through two complementary configuration blocks in `application.yaml`:
 
-Because GORM is registered under the `"gorm.io/gorm"` package key, you can control GORM's log level independently from
-your application's global level in `application.yaml` (or profile-specific files like `application-prod.yaml`) under
-`rays.logging.loggers`:
+1. **`rays.logging.loggers["gorm.io/gorm"]`** — controls the **log level** (`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`).
+2. **`rays.gorm.logging`** — controls **GORM logger behavior** (slow-query threshold, parameter redaction, `ErrRecordNotFound`, and full query tracing).
+
+### Default `rays.gorm.logging` Properties
+
+| Property | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `slowThreshold` | `duration` | `200ms` | Queries taking longer than this duration log a slow-query warning at `WARN`. Set to `0s` to disable slow-query warnings. |
+| `ignoreRecordNotFoundError` | `bool` | `true` | Suppresses `gorm.ErrRecordNotFound` errors in SQL trace logs. |
+| `parameterizedQueries` | `bool` | `true` | **Secure by default:** implements GORM's `ParamsFilter` so SQL logs keep `?` placeholders instead of interpolating bound parameter values. |
+| `traceAll` | `bool` | `false` | Logs all executed SQL queries at `INFO` level (without needing `db.Debug()`). |
 
 ```yaml
+# config/application.yaml
 rays:
   logging:
     level: INFO
@@ -81,12 +85,46 @@ rays:
       gorm.io/gorm: WARN
       # Optional: control Rays ORM's own internal logs separately
       github.com/BeamFoundry/rays-orm/: INFO
+
+  gorm:
+    logging:
+      slowThreshold: 200ms
+      ignoreRecordNotFoundError: true
+      parameterizedQueries: true
+      traceAll: false
 ```
 
 Prefix matching with a trailing slash (e.g. `gorm.io/: ERROR`) is also supported by Rays's logger matching rules, with
 exact package keys (`gorm.io/gorm`) taking precedence over broader prefixes.
 
-For example, to silence GORM warnings in production while keeping SQL errors visible:
+### Parameter Redaction & Development Profile Overrides
+
+Because Rays routes GORM logs through your application's `slog` pipeline (which may forward structured records to
+centralized log aggregators), **`parameterizedQueries` defaults to `true`**. Even when a query fails or triggers a
+slow-query warning, bound parameter values (such as emails, tokens, or PII) are never interpolated into the logged
+`query` field:
+
+```text
+# With parameterizedQueries: true (default)
+query="SELECT * FROM `users` WHERE email = ? AND api_token = ?"
+```
+
+During local development, you can override this in a `dev` profile (`config/application-dev.yaml`) to render literal
+SQL values and trace all queries:
+
+```yaml
+# config/application-dev.yaml (active when running with --profile dev)
+rays:
+  logging:
+    loggers:
+      gorm.io/gorm: INFO
+  gorm:
+    logging:
+      parameterizedQueries: false
+      traceAll: true
+```
+
+And in production, you can raise the GORM log level to `ERROR` while keeping parameter redaction active:
 
 ```yaml
 # config/application-prod.yaml
@@ -98,8 +136,8 @@ rays:
 
 ## Customizing `slog-gorm` Options per Database
 
-If you need custom `slog-gorm` options on a specific `*gorm.DB` (such as a custom slow-query threshold, logging
-`ErrRecordNotFound`, or tracing all queries), pass an explicit `Logger` in `gorm.Config`. Inject `Environment` and use
+If you need custom `slog-gorm` options on a specific `*gorm.DB` (such as custom context attributes via
+`WithContextValue` / `WithContextFunc`), pass an explicit `Logger` in `gorm.Config`. Inject `Environment` and use
 `LoggerForPackage("gorm.io/gorm")` so the custom logger still respects your `rays.logging.loggers` configuration:
 
 ```go
@@ -127,8 +165,7 @@ func (this *DBConfig) DB() (*gorm.DB, Error) {
     db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
         Logger: sloggorm.New(
             sloggorm.WithHandler(gormLog.Handler()),
-            sloggorm.WithSlowThreshold(200*time.Millisecond),
-            sloggorm.WithTraceAll(),
+            sloggorm.WithSlowThreshold(500*time.Millisecond),
         ),
     })
     if err != nil {
@@ -140,5 +177,6 @@ func (this *DBConfig) DB() (*gorm.DB, Error) {
 var _, _ = any(&DBConfig{}).(Stereotype)
 ```
 
-You can also override `gorm.Config{Logger: ...}` with any custom `gorm.io/gorm/logger.Interface` implementation (for
-example, `gormlogger.Discard`) if you want to bypass `slog-gorm` entirely for a given connection.
+> Note: A raw `sloggorm.New(...)` logger does not implement `gorm.ParamsFilter` or `LogMode(gormlogger.Silent)`. Prefer
+> `rays.gorm.logging` configuration when possible, or override `gorm.Config{Logger: gormlogger.Discard}` to silence a
+> specific connection completely.

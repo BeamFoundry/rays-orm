@@ -3,22 +3,12 @@ package autoconfig
 import (
 	"context"
 
-	"github.com/BeamFoundry/rays"
-	sloggorm "github.com/orandin/slog-gorm"
-	gormlogger "gorm.io/gorm/logger"
+	_ "github.com/BeamFoundry/rays" // rays
 
 	. "github.com/BeamFoundry/rays-orm/pkg/core"
 	. "github.com/BeamFoundry/rays-orm/pkg/tx"
 	. "github.com/BeamFoundry/rays/pkg/core"
 )
-
-func init() {
-	gormlogger.Default = sloggorm.New(
-		sloggorm.WithHandler(
-			rays.ApplicationContext().LoggerForPackage("gorm.io/gorm").Handler(),
-		),
-	)
-}
 
 type GormConfiguration struct {
 	Configuration

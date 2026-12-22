@@ -614,11 +614,12 @@ func (r *AnalyticsRepository) GetAverageAgeByRole(role string) float64 {
 
 Importing `_ "github.com/BeamFoundry/rays-orm"` automatically configures `gorm.io/gorm/logger.Default` to use
 `slog-gorm` backed by `rays.ApplicationContext().LoggerForPackage("gorm.io/gorm").Handler()`. Any `gorm.Open(..., &gorm.Config{})`
-without an explicit `Logger` automatically routes its logs through Rays (including handler format, color, wrappers, and
-`GinkgoWriter` in `rays/pkg/testing`).
+without an explicit `Logger` automatically routes its logs through Rays (including handler format, color, wrappers,
+per-session `LogMode(Silent)`/`Debug()`, and `GinkgoWriter` in `rays/pkg/testing`).
 
-To control GORM's log level independently from your global log level, configure the `"gorm.io/gorm"` key under
-`rays.logging.loggers` in `application.yaml`:
+By default, bound SQL parameter values are redacted (`parameterizedQueries: true`) and queries slower than `200ms` log
+at `WARN`. Control GORM's log level under `rays.logging.loggers["gorm.io/gorm"]` and its behavior under
+`rays.gorm.logging` in `application.yaml` (and override `parameterizedQueries: false` in a `dev` profile if needed):
 
 ```yaml
 rays:
@@ -627,8 +628,14 @@ rays:
     loggers:
       gorm.io/gorm: WARN
       github.com/BeamFoundry/rays-orm/: INFO
+  gorm:
+    logging:
+      slowThreshold: 200ms
+      ignoreRecordNotFoundError: true
+      parameterizedQueries: true
+      traceAll: false
 ```
 
-For per-database `slog-gorm` customization (such as slow-query thresholds or `WithTraceAll()`), see
+For development profile examples and per-database customization, see
 [Chapter 5: Logging Integration](docs/content/docs/5-logging.md).
 
