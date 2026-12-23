@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/BeamFoundry/rays v0.5.0
 	github.com/onsi/ginkgo/v2 v2.37.0
-	github.com/onsi/gomega v1.46.0
+	github.com/onsi/gomega v1.47.1
 	github.com/orandin/slog-gorm v1.4.0
 	github.com/timandy/routine v1.1.6
 	gorm.io/driver/sqlite v1.6.0
