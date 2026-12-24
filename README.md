@@ -39,7 +39,8 @@ This allows you to use types, query helpers, and stream primitives directly with
   When a Service starts a transaction, the `*gorm.DB` transaction object is bound to the current goroutine.
   Downstream repositories transparently inherit this transaction without requiring you to pass it via function arguments.
 3. **IoC Managed DB:** You define a standard `*gorm.DB` Beam, and the framework's `GormTransactional` handles the rest.
-4. **Secure by Default (SQL Injection Prevention):** The auto-generated query builder does not concatenate raw strings.
+4. **Automatic Rays Logging Integration:** Importing `_ "github.com/BeamFoundry/rays-orm"` automatically wires GORM's default logger (`gorm.io/gorm/logger.Default`) to Rays's `slog`-based logger via `slog-gorm` under the `"gorm.io/gorm"` package key.
+5. **Secure by Default (SQL Injection Prevention):** The auto-generated query builder does not concatenate raw strings.
 It automatically translates your method names into **parameterized queries** using `?` placeholders, ensuring that all database
 interactions are natively protected against SQL injection attacks without requiring manual sanitization.
 
@@ -108,7 +109,7 @@ func (this *DbMigrator) PostConstruct() Error {
 ### 3. The Entrypoint
 
 In your `main.go`, you simply need to underscore import the `rays-orm` package. This ensures the framework detects
-the `GormTransactional` and prepares the repository generation hooks.
+the `GormTransactional`, wires GORM's default logger into Rays logging, and prepares the repository generation hooks.
 
 ```go
 package main
@@ -608,4 +609,33 @@ func (r *AnalyticsRepository) GetAverageAgeByRole(role string) float64 {
     return average
 }
 ```
+
+## Logging Integration
+
+Importing `_ "github.com/BeamFoundry/rays-orm"` automatically configures `gorm.io/gorm/logger.Default` to use
+`slog-gorm` backed by `rays.ApplicationContext().LoggerForPackage("gorm.io/gorm").Handler()`. Any `gorm.Open(..., &gorm.Config{})`
+without an explicit `Logger` automatically routes its logs through Rays (including handler format, color, wrappers,
+per-session `LogMode(Silent)`/`Debug()`, and `GinkgoWriter` in `rays/pkg/testing`).
+
+By default, bound SQL parameter values are redacted (`parameterizedQueries: true`) and queries slower than `200ms` log
+at `WARN`. Control GORM's log level under `rays.logging.loggers["gorm.io/gorm"]` and its behavior under
+`rays.gorm.logging` in `application.yaml` (and override `parameterizedQueries: false` in a `dev` profile if needed):
+
+```yaml
+rays:
+  logging:
+    level: INFO
+    loggers:
+      gorm.io/gorm: WARN
+      github.com/BeamFoundry/rays-orm/: INFO
+  gorm:
+    logging:
+      slowThreshold: 200ms
+      ignoreRecordNotFoundError: true
+      parameterizedQueries: true
+      traceAll: false
+```
+
+For development profile examples and per-database customization, see
+[Chapter 5: Logging Integration](docs/content/docs/5-logging.md).
 

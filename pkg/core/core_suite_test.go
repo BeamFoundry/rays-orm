@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	sloggorm "github.com/orandin/slog-gorm"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 
@@ -27,11 +26,7 @@ func TestOrm(t *testing.T) {
 }
 
 var _ = BeforeEach(func() {
-	db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
-		Logger: sloggorm.New(
-			sloggorm.WithHandler(GetLogger().Handler()),
-		),
-	})
+	db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(db.AutoMigrate(&User{})).NotTo(HaveOccurred())
 	Expect(db.AutoMigrate(&Animal{})).NotTo(HaveOccurred())
@@ -712,11 +707,7 @@ func (this *ContextSplitDBConfig) DB(ctx context.Context) *gorm.DB {
 }
 
 func openTestSQLiteDB() *gorm.DB {
-	db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{
-		Logger: sloggorm.New(
-			sloggorm.WithHandler(GetLogger().Handler()),
-		),
-	})
+	db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
 	Expect(err).NotTo(HaveOccurred())
 	return db
 }

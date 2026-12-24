@@ -1,0 +1,7 @@
+rays:
+  gorm:
+    logging:
+      slowThreshold: 200ms
+      ignoreRecordNotFoundError: true
+      parameterizedQueries: true
+      traceAll: false
