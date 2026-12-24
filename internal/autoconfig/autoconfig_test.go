@@ -115,9 +115,10 @@ var _ = Describe("GormConfiguration", func() {
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(sqlDB.Close)
 
-		// Query missing table with a bound secret to trigger a real GORM SQL error
+		// Query missing table with a bound secret via both First and Scan (RecorderParamsFilter)
 		var row testSecretRow
 		Expect(db.Where("token = ?", "super-secret-token").First(&row).Error).To(HaveOccurred())
+		Expect(db.Table("missing_scan_rows").Where("token = ?", "scan-secret-token").Scan(&row).Error).To(HaveOccurred())
 
 		out := buf.String()
 		Expect(out).To(ContainSubstring("gorm info msg"))
@@ -127,6 +128,7 @@ var _ = Describe("GormConfiguration", func() {
 		Expect(out).NotTo(ContainSubstring("SELECT ignored_not_found"))
 		Expect(out).To(ContainSubstring("token = ?"))
 		Expect(out).NotTo(ContainSubstring("super-secret-token"))
+		Expect(out).NotTo(ContainSubstring("scan-secret-token"))
 	})
 
 	It("applies rays.gorm.logging ConfigurationProperties overrides", func() {
@@ -173,15 +175,17 @@ var _ = Describe("GormConfiguration", func() {
 
 		var row testSecretRow
 		Expect(db.Where("token = ?", "dev-visible-token").First(&row).Error).To(HaveOccurred())
+		Expect(db.Table("missing_scan_rows").Where("token = ?", "dev-scan-token").Scan(&row).Error).To(HaveOccurred())
 
 		out := buf.String()
 		Expect(out).To(ContainSubstring("SELECT traced_all"))
 		Expect(out).NotTo(ContainSubstring("slow sql query"))
 		Expect(out).To(ContainSubstring("SELECT logged_not_found"))
 		Expect(out).To(ContainSubstring("dev-visible-token"))
+		Expect(out).To(ContainSubstring("dev-scan-token"))
 	})
 
-	It("honors LogMode(Silent) before rendering SQL and allows re-enabling via LogMode(Info)", func() {
+	It("honors per-session LogMode ceilings (Silent, Error, Warn, Info) before rendering SQL", func() {
 		var buf bytes.Buffer
 		GetLogger().SetOutput(&buf)
 		DeferCleanup(func() {
@@ -195,12 +199,19 @@ var _ = Describe("GormConfiguration", func() {
 				"gorm.io/gorm": "INFO",
 			},
 		}, "rays.logging")).NotTo(HaveOccurred())
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"slowThreshold":             "200ms",
+			"ignoreRecordNotFoundError": true,
+			"traceAll":                  true,
+		}, "rays.gorm.logging")).NotTo(HaveOccurred())
 
 		AddBeamFor(&stubDBConfig{})
 		GetContainer().EnableScanning()
 		Expect(GetContainer().Initialize()).To(Succeed())
 
 		ctx := context.Background()
+
+		// 1. Silent suppresses Info/Warn/Error and Trace without calling fc()
 		silent := gormlogger.Default.LogMode(gormlogger.Silent)
 		silent.Info(ctx, "silent info")
 		silent.Warn(ctx, "silent warn")
@@ -214,7 +225,60 @@ var _ = Describe("GormConfiguration", func() {
 		Expect(fcCalled).To(BeFalse())
 		Expect(buf.String()).NotTo(ContainSubstring("silent"))
 
-		// Switching back to LogMode(Info) (as db.Debug() does) re-enables tracing for that session
+		// 2. Error suppresses Info, Warn, slow queries, ignored ErrRecordNotFound, and traceAll
+		buf.Reset()
+		errMode := gormlogger.Default.LogMode(gormlogger.Error)
+		errMode.Info(ctx, "err_mode info")
+		errMode.Warn(ctx, "err_mode warn")
+		errMode.Error(ctx, "err_mode error")
+
+		errModeFcCalled := false
+		errMode.Trace(ctx, time.Now().Add(-300*time.Millisecond), func() (string, int64) {
+			errModeFcCalled = true
+			return "SELECT err_mode_slow", 1
+		}, nil)
+		errMode.Trace(ctx, time.Now().Add(-300*time.Millisecond), func() (string, int64) {
+			errModeFcCalled = true
+			return "SELECT err_mode_not_found", 0
+		}, gorm.ErrRecordNotFound)
+		Expect(errModeFcCalled).To(BeFalse())
+
+		errMode.Trace(ctx, time.Now(), func() (string, int64) {
+			return "SELECT err_mode_failed", 0
+		}, errors.New("boom"))
+		errOut := buf.String()
+		Expect(errOut).NotTo(ContainSubstring("err_mode info"))
+		Expect(errOut).NotTo(ContainSubstring("err_mode warn"))
+		Expect(errOut).To(ContainSubstring("err_mode error"))
+		Expect(errOut).To(ContainSubstring("SELECT err_mode_failed"))
+
+		// 3. Warn suppresses Info and traceAll, while still allowing Warn, slow queries, and errors
+		buf.Reset()
+		warnMode := gormlogger.Default.LogMode(gormlogger.Warn)
+		warnMode.Info(ctx, "warn_mode info")
+		warnMode.Warn(ctx, "warn_mode warn")
+
+		warnModeFastCalled := false
+		warnMode.Trace(ctx, time.Now(), func() (string, int64) {
+			warnModeFastCalled = true
+			return "SELECT warn_mode_fast_trace", 1
+		}, nil)
+		Expect(warnModeFastCalled).To(BeFalse())
+
+		warnMode.Trace(ctx, time.Now().Add(-300*time.Millisecond), func() (string, int64) {
+			return "SELECT warn_mode_slow", 1
+		}, nil)
+		warnMode.Trace(ctx, time.Now(), func() (string, int64) {
+			return "SELECT warn_mode_failed", 0
+		}, errors.New("warn boom"))
+		warnOut := buf.String()
+		Expect(warnOut).NotTo(ContainSubstring("warn_mode info"))
+		Expect(warnOut).To(ContainSubstring("warn_mode warn"))
+		Expect(warnOut).To(ContainSubstring("SELECT warn_mode_slow"))
+		Expect(warnOut).To(ContainSubstring("SELECT warn_mode_failed"))
+
+		// 4. Switching back to LogMode(Info) (as db.Debug() does) re-enables tracing for that session
+		buf.Reset()
 		debug := silent.LogMode(gormlogger.Info)
 		debug.Trace(ctx, time.Now(), func() (string, int64) {
 			return "SELECT debug_session", 1

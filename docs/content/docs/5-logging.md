@@ -27,8 +27,11 @@ Because `LoggerForPackage("gorm.io/gorm")` returns a live proxy-backed `Logging`
 * **Live reconfiguration:** When the container boots, resets, or applies handler wrappers (such as OpenTelemetry log
   bridges via `WrapLoggingHandler`), GORM's logger automatically picks up the configured handler, format, color, source
   location, output writer, and log level.
-* **Per-session `LogMode` support:** Calling `db.Logger.LogMode(gormlogger.Silent)` suppresses all GORM logs for that
-  session *before* SQL is rendered, and `db.Debug()` (`LogMode(gormlogger.Info)`) enables query tracing for that session.
+* **Per-session `LogMode` support:** `LogMode` returns a new logger copy, so install it on a session with
+  `db.Session(&gorm.Session{Logger: db.Logger.LogMode(gormlogger.Silent)})` (or `gormlogger.Error` / `gormlogger.Warn`)
+  to cap or suppress logging for that session *before* SQL is rendered; `db.Debug()` installs `LogMode(gormlogger.Info)`
+  on a new session to trace its queries.
+  *(Calling `db.Logger.LogMode(...)` alone without attaching the returned logger to a `gorm.Session` does not affect subsequent queries.)*
 * **Clean test output:** In Ginkgo test suites using `github.com/BeamFoundry/rays/pkg/testing`, GORM output is
   automatically directed to `GinkgoWriter` without setting `Logger` in each test's `gorm.Config{}`.
 
@@ -72,8 +75,8 @@ GORM logging is controlled through two complementary configuration blocks in `ap
 | :--- | :--- | :--- | :--- |
 | `slowThreshold` | `duration` | `200ms` | Queries taking longer than this duration log a slow-query warning at `WARN`. Set to `0s` to disable slow-query warnings. |
 | `ignoreRecordNotFoundError` | `bool` | `true` | Suppresses `gorm.ErrRecordNotFound` errors in SQL trace logs. |
-| `parameterizedQueries` | `bool` | `true` | **Secure by default:** implements GORM's `ParamsFilter` so SQL logs keep `?` placeholders instead of interpolating bound parameter values. |
-| `traceAll` | `bool` | `false` | Logs all executed SQL queries at `INFO` level (without needing `db.Debug()`). |
+| `parameterizedQueries` | `bool` | `true` | **Secure by default:** implements GORM's `ParamsFilter` (and configures `gormlogger.RecorderParamsFilter` for `Scan` queries) so SQL logs keep `?` placeholders instead of interpolating bound parameter values. |
+| `traceAll` | `bool` | `false` | Logs all executed SQL queries at `INFO` level (without needing `db.Debug()`). Requires `rays.logging.loggers["gorm.io/gorm"]` (or the global `rays.logging.level`) to be `INFO` or lower (`DEBUG`/`TRACE`) — a `WARN` or `ERROR` setting filters out `INFO` query traces even when `traceAll: true` or `db.Debug()` is active. |
 
 ```yaml
 # config/application.yaml
@@ -110,10 +113,18 @@ query="SELECT * FROM `users` WHERE email = ? AND api_token = ?"
 ```
 
 During local development, you can override this in a `dev` profile (`config/application-dev.yaml`) to render literal
-SQL values and trace all queries:
+SQL values and trace all queries. Ensure your `main.go` registers the `config/` directory with `ctx.AddConfigFS(...)`
+and activates the `dev` profile with `ctx.SetActiveProfiles(...)` (for example from a `--profile` flag, as shown in
+[Chapter 6: Testing & Environments](/rays-orm/docs/6-testing-environments/) and the Rays entrypoint guide):
+
+```go
+ctx := rays.ApplicationContext()
+_ = ctx.AddConfigFS(os.DirFS("./config"))
+_ = ctx.SetActiveProfiles([]string{"dev"})
+```
 
 ```yaml
-# config/application-dev.yaml (active when running with --profile dev)
+# config/application-dev.yaml
 rays:
   logging:
     loggers:
