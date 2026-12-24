@@ -128,7 +128,16 @@ var _ = Describe("GormConfiguration", func() {
 		Expect(out).NotTo(ContainSubstring("SELECT ignored_not_found"))
 		Expect(out).To(ContainSubstring("token = ?"))
 		Expect(out).NotTo(ContainSubstring("super-secret-token"))
+		Expect(out).To(ContainSubstring("missing_scan_rows"))
 		Expect(out).NotTo(ContainSubstring("scan-secret-token"))
+
+		// Recorder.Interface caps callbacks at Warn (matching stock GORM's Recorder)
+		buf.Reset()
+		gormlogger.Recorder.Info(ctx, "recorder info suppressed")
+		gormlogger.Recorder.Warn(ctx, "recorder warn visible")
+		recOut := buf.String()
+		Expect(recOut).NotTo(ContainSubstring("recorder info suppressed"))
+		Expect(recOut).To(ContainSubstring("recorder warn visible"))
 	})
 
 	It("applies rays.gorm.logging ConfigurationProperties overrides", func() {
@@ -183,6 +192,14 @@ var _ = Describe("GormConfiguration", func() {
 		Expect(out).To(ContainSubstring("SELECT logged_not_found"))
 		Expect(out).To(ContainSubstring("dev-visible-token"))
 		Expect(out).To(ContainSubstring("dev-scan-token"))
+
+		// Shutdown runs PreDestroy, restoring secure baseline defaults (parameterizedQueries=true)
+		Expect(GetContainer().Shutdown()).To(Succeed())
+		buf.Reset()
+		Expect(db.Where("token = ?", "post-shutdown-secret").First(&row).Error).To(HaveOccurred())
+		afterShutdown := buf.String()
+		Expect(afterShutdown).To(ContainSubstring("token = ?"))
+		Expect(afterShutdown).NotTo(ContainSubstring("post-shutdown-secret"))
 	})
 
 	It("honors per-session LogMode ceilings (Silent, Error, Warn, Info) before rendering SQL", func() {
@@ -276,10 +293,40 @@ var _ = Describe("GormConfiguration", func() {
 		Expect(warnOut).To(ContainSubstring("warn_mode warn"))
 		Expect(warnOut).To(ContainSubstring("SELECT warn_mode_slow"))
 		Expect(warnOut).To(ContainSubstring("SELECT warn_mode_failed"))
+	})
 
-		// 4. Switching back to LogMode(Info) (as db.Debug() does) re-enables tracing for that session
-		buf.Reset()
-		debug := silent.LogMode(gormlogger.Info)
+	It("enables query tracing on LogMode(Info) when traceAll is false", func() {
+		var buf bytes.Buffer
+		GetLogger().SetOutput(&buf)
+		DeferCleanup(func() {
+			GetLogger().SetOutput(GinkgoWriter)
+		})
+
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"level": "DEBUG",
+			"color": "OFF",
+			"loggers": map[string]any{
+				"gorm.io/gorm": "INFO",
+			},
+		}, "rays.logging")).NotTo(HaveOccurred())
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"traceAll": false,
+		}, "rays.gorm.logging")).NotTo(HaveOccurred())
+
+		AddBeamFor(&stubDBConfig{})
+		GetContainer().EnableScanning()
+		Expect(GetContainer().Initialize()).To(Succeed())
+
+		ctx := context.Background()
+
+		// Fast successful query is NOT traced before LogMode(Info)
+		gormlogger.Default.Trace(ctx, time.Now(), func() (string, int64) {
+			return "SELECT not_traced_default", 1
+		}, nil)
+		Expect(buf.String()).NotTo(ContainSubstring("SELECT not_traced_default"))
+
+		// Switching to LogMode(Info) (even from Silent, as db.Debug() does) enables query tracing
+		debug := gormlogger.Default.LogMode(gormlogger.Silent).LogMode(gormlogger.Info)
 		debug.Trace(ctx, time.Now(), func() (string, int64) {
 			return "SELECT debug_session", 1
 		}, nil)

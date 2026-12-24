@@ -55,6 +55,7 @@ var (
 
 	_    gormlogger.Interface = gormSlogLogger{}
 	_    gorm.ParamsFilter    = gormSlogLogger{}
+	_    BeamPreDestroy       = &GormLoggingProperties{}
 	_, _                      = any(&GormLoggingProperties{}).(Stereotype)
 )
 
@@ -62,17 +63,21 @@ func init() {
 	//nolint:errcheck // Default embedded YAML configuration cannot fail to register
 	rays.ApplicationContext().AddDefaultConfigFS(defaultConfigFS)
 
-	defaultGormLogger.state.Store(newGormLoggerState(&GormLoggingProperties{
+	defaultGormLogger.state.Store(defaultGormLoggerState())
+
+	bridge := gormSlogLogger{store: &defaultGormLogger}
+	gormlogger.Default = bridge
+	gormlogger.Recorder.Interface = bridge.LogMode(gormlogger.Warn)
+	gormlogger.RecorderParamsFilter = bridge.ParamsFilter
+}
+
+func defaultGormLoggerState() *gormLoggerState {
+	return newGormLoggerState(&GormLoggingProperties{
 		slowThreshold:             defaultSlowThreshold,
 		ignoreRecordNotFoundError: true,
 		parameterizedQueries:      true,
 		traceAll:                  false,
-	}))
-
-	bridge := gormSlogLogger{store: &defaultGormLogger}
-	gormlogger.Default = bridge
-	gormlogger.Recorder.Interface = bridge
-	gormlogger.RecorderParamsFilter = bridge.ParamsFilter
+	})
 }
 
 func newGormLoggerState(props *GormLoggingProperties) *gormLoggerState {
@@ -105,6 +110,12 @@ func (this *gormLoggerState) isQualifyingError(err error) bool {
 // PostConstruct applies the configured "rays.gorm.logging" properties to GORM's default logger.
 func (this *GormLoggingProperties) PostConstruct() Error {
 	defaultGormLogger.state.Store(newGormLoggerState(this))
+	return nil
+}
+
+// PreDestroy restores GORM's default logger back to its secure baseline defaults on container teardown.
+func (this *GormLoggingProperties) PreDestroy() Error {
+	defaultGormLogger.state.Store(defaultGormLoggerState())
 	return nil
 }
 
