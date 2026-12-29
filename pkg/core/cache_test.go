@@ -151,6 +151,20 @@ type collidingImplicitL1RepoB struct {
 	cachecore.Cacheable `Name:"l1_imp_b" QueryRegion:"l1_imp_shared.l1"`
 }
 
+//nolint:unused // Inspected via reflection in PostConstruct
+type uncachedBuilderL1RepoA struct {
+	OrmRepository[User, uint]
+	cachecore.Cacheable `Name:"l1_builder_a" QueryRegion:"l1_builder_shared"`
+
+	queryAllByAgeBetween func(uint, uint) *gorm.DB `@:"Cache{L1Only=true}"`
+	streamAllByName      func(string) Stream[User] `@:"Cache{L1Only=true}"`
+}
+
+type uncachedBuilderL1RepoB struct {
+	OrmRepository[User, uint]
+	cachecore.Cacheable `Name:"l1_builder_b" QueryRegion:"l1_builder_shared.l1"`
+}
+
 type splitCachedDBConfig struct {
 	Configuration
 	dbA *gorm.DB
@@ -169,7 +183,8 @@ func (this *splitCachedDBConfig) DB(ctx context.Context) *gorm.DB {
 	repoType := OrmRepositoryTypeFromContext(ctx)
 	if repoType == reflect.TypeFor[*collidingSplitUserRepoB]() ||
 		repoType == reflect.TypeFor[*isolatedSplitUserRepoB]() ||
-		repoType == reflect.TypeFor[*collidingImplicitL1RepoB]() {
+		repoType == reflect.TypeFor[*collidingImplicitL1RepoB]() ||
+		repoType == reflect.TypeFor[*uncachedBuilderL1RepoB]() {
 		return this.dbB
 	}
 	return this.dbA
@@ -551,6 +566,15 @@ var _ = Describe("Repository Caching (rays-cache/pkg/repo)", func() {
 		l1CollisionErr := GetContainer().Initialize()
 		Expect(l1CollisionErr).To(HaveOccurred())
 		Expect(l1CollisionErr.Name()).To(Equal("IllegalStateError"))
+
+		// 1c. Uncached *gorm.DB and Stream[T] fields do not falsely reserve implicit .l1 regions
+		GetContainer().Reset()
+		AddBeamFor(&splitCachedDBConfig{})
+		AddBeamFor(newTestCacheManager(nil, nil))
+		AddBeamFor(&uncachedBuilderL1RepoA{})
+		AddBeamFor(&uncachedBuilderL1RepoB{})
+		GetContainer().EnableScanning()
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
 
 		// 2. Distinct Cacheable Name tags isolate split-DB caches and handle partial multi-DB commit
 		GetContainer().Reset()

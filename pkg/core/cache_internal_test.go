@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -206,20 +207,36 @@ func TestCacheHelpers(t *testing.T) {
 		t.Fatal("expected custom GormTransactional to serve as its own driver identity")
 	}
 
-	// collectRepoCacheRegions skips empty, duplicates, and skipped fields while collecting evicts and implicit .l1 regions.
+	// collectRepoCacheRegions reserves only effective target regions (Name over Region),
+	// implicit .l1 regions, and eviction targets for cache-eligible fields.
 	meta := &repo.RepoMetadata{
 		Name:        "users",
 		QueryRegion: "users.queries",
 		Fields: map[string]repo.FieldCacheMetadata{
-			"skip":   {Mode: repo.FieldCacheSkip, Region: "ignored"},
-			"q":      {Mode: repo.FieldCacheEnabled, Name: "users.custom", Region: "users.queries"},
-			"l1Only": {Mode: repo.FieldCacheEnabled, L1Only: true},
-			"evict":  {Mode: repo.FieldCacheEvict, Evicts: []repo.FieldEvictMetadata{{Name: "users.ev1", Region: "users.ev2"}}},
+			"skip":       {Mode: repo.FieldCacheSkip, Region: "ignored.skip"},
+			"nameWins":   {Mode: repo.FieldCacheEnabled, Name: "users.custom", Region: "ignored.region"},
+			"regionOnly": {Mode: repo.FieldCacheEnabled, Region: "users.list"},
+			"l1Only":     {Mode: repo.FieldCacheEnabled, L1Only: true},
+			"evict": {Mode: repo.FieldCacheEvict, Evicts: []repo.FieldEvictMetadata{
+				{Name: "users.ev1", Region: "ignored.ev"},
+				{Region: "users.ev2"},
+				{},
+			}},
 		},
 	}
-	regions := collectRepoCacheRegions(meta)
-	if len(regions) != 6 {
-		t.Fatalf("expected 6 unique regions (including implicit .l1), got %v", regions)
+	regions := collectRepoCacheRegions(meta, []string{"nameWins", "regionOnly", "l1Only", "evict"})
+	slices.Sort(regions)
+	expected := []string{
+		"users",
+		"users.custom",
+		"users.ev1",
+		"users.ev2",
+		"users.list",
+		"users.queries",
+		"users.queries.l1",
+	}
+	if !slices.Equal(regions, expected) {
+		t.Fatalf("expected regions %v, got %v", expected, regions)
 	}
 
 	// withMergedLoadContext preserves provider values/deadlines and falls back to loadCtx values/cancellation.

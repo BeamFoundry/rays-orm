@@ -355,30 +355,24 @@ func (this *OrmRepository[T, ID]) PostConstruct(parent any) Error {
 	if cacheErr != nil {
 		return cacheErr
 	}
-	if cacheMeta.Enabled {
-		if this.resolver != nil {
-			return NewError(
-				"IllegalStateError",
-				"Cacheable cannot be combined with GormTransactionalResolver",
-				"repository", reflectType.String(),
-			)
-		}
-		if cm := this.resolveCacheManager(); cm != nil {
-			if regErr := registerCacheRegions(cm, resolveDriverIdentity(this.transactionManager), &cacheMeta, reflectType.String()); regErr != nil {
-				return regErr
-			}
-			this.idExtractor = buildIDExtractor[T, ID](queryBuilder.schema)
-			rc, err := repo.NewRepositoryCache[T, ID](reflectType, cm, this.txManager, this.idExtractor)
-			if err != nil {
-				return err
-			}
-			this.repoCache = rc
-			this.txProvider = repo.NewCacheTransactionProvider(this.txManager)
-		} else {
-			this.logger.Warn("Repository embeds Cacheable but no CacheManager beam is registered; running uncached", "repository", reflectType.String())
-		}
+	if cacheMeta.Enabled && this.resolver != nil {
+		return NewError(
+			"IllegalStateError",
+			"Cacheable cannot be combined with GormTransactionalResolver",
+			"repository", reflectType.String(),
+		)
 	}
 
+	type pendingField struct {
+		function  *reflect.StructField
+		gormQuery *gormQuery[T, ID]
+		queryFn   func([]reflect.Value) []reflect.Value
+		isEvict   bool
+		eligible  bool
+	}
+
+	var pending []pendingField
+	var cachedFields []string
 	for field := range reflectType.Elem().Fields() {
 		if field.Type.Kind() != reflect.Func {
 			continue
@@ -404,12 +398,44 @@ func (this *OrmRepository[T, ID]) PostConstruct(parent any) Error {
 			queryFn = gormQuery.Query(this.tx)
 		}
 
-		if this.repoCache != nil && (isEvict || function.Type.Out(0) != gormDBType) {
-			hasTrailingErr := function.Type.NumOut() > 1 && function.Type.Out(1) == langErrorType
-			if gormQuery != nil && !hasTrailingErr {
-				syntheticField := *function
-				syntheticField.Type = withTrailingErrorType(function.Type)
-				wrapped, wrapErr := this.repoCache.WrapQueryFunc(&syntheticField, gormQuery.QueryReportingError(this.tx))
+		eligible := cacheMeta.Enabled && isFieldCacheEligible(function.Type, &fieldMeta)
+		if eligible {
+			cachedFields = append(cachedFields, function.Name)
+		}
+		pending = append(pending, pendingField{
+			function:  function,
+			gormQuery: gormQuery,
+			queryFn:   queryFn,
+			isEvict:   isEvict,
+			eligible:  eligible,
+		})
+	}
+
+	if cacheMeta.Enabled {
+		if cm := this.resolveCacheManager(); cm != nil {
+			if regErr := registerCacheRegions(cm, resolveDriverIdentity(this.transactionManager), &cacheMeta, cachedFields, reflectType.String()); regErr != nil {
+				return regErr
+			}
+			this.idExtractor = buildIDExtractor[T, ID](queryBuilder.schema)
+			rc, err := repo.NewRepositoryCache[T, ID](reflectType, cm, this.txManager, this.idExtractor)
+			if err != nil {
+				return err
+			}
+			this.repoCache = rc
+			this.txProvider = repo.NewCacheTransactionProvider(this.txManager)
+		} else {
+			this.logger.Warn("Repository embeds Cacheable but no CacheManager beam is registered; running uncached", "repository", reflectType.String())
+		}
+	}
+
+	for _, pf := range pending {
+		queryFn := pf.queryFn
+		if this.repoCache != nil && pf.eligible {
+			hasTrailingErr := pf.function.Type.NumOut() > 1 && pf.function.Type.Out(1) == langErrorType
+			if pf.gormQuery != nil && !hasTrailingErr {
+				syntheticField := *pf.function
+				syntheticField.Type = withTrailingErrorType(pf.function.Type)
+				wrapped, wrapErr := this.repoCache.WrapQueryFunc(&syntheticField, pf.gormQuery.QueryReportingError(this.tx))
 				if wrapErr != nil {
 					return wrapErr
 				}
@@ -417,7 +443,7 @@ func (this *OrmRepository[T, ID]) PostConstruct(parent any) Error {
 					return wrapped(in)[:1]
 				}
 			} else {
-				wrapped, wrapErr := this.repoCache.WrapQueryFunc(function, queryFn)
+				wrapped, wrapErr := this.repoCache.WrapQueryFunc(pf.function, queryFn)
 				if wrapErr != nil {
 					return wrapErr
 				}
@@ -425,11 +451,11 @@ func (this *OrmRepository[T, ID]) PostConstruct(parent any) Error {
 			}
 		}
 
-		f := reflect.ValueOf(parent).Elem().FieldByName(function.Name)
-		if !function.IsExported() {
+		f := reflect.ValueOf(parent).Elem().FieldByName(pf.function.Name)
+		if !pf.function.IsExported() {
 			f = UnprotectValue(f)
 		}
-		f.Set(reflect.MakeFunc(function.Type, queryFn))
+		f.Set(reflect.MakeFunc(pf.function.Type, queryFn))
 	}
 	return nil
 }

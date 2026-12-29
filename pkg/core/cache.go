@@ -87,8 +87,8 @@ func resolveDriverIdentity(tx GormTransactional) any {
 	return tx
 }
 
-func registerCacheRegions(cm cachecore.CacheManager, driver any, meta *repo.RepoMetadata, repoName string) Error {
-	regions := collectRepoCacheRegions(meta)
+func registerCacheRegions(cm cachecore.CacheManager, driver any, meta *repo.RepoMetadata, cachedFields []string, repoName string) Error {
+	regions := collectRepoCacheRegions(meta, cachedFields)
 	cacheRegionDriversMu.Lock()
 	defer cacheRegionDriversMu.Unlock()
 
@@ -109,8 +109,30 @@ func registerCacheRegions(cm cachecore.CacheManager, driver any, meta *repo.Repo
 	return nil
 }
 
-func collectRepoCacheRegions(meta *repo.RepoMetadata) []string {
-	seen := make(map[string]struct{}, 2+len(meta.Fields))
+func targetRegionName(name, region string) string {
+	if name != "" {
+		return name
+	}
+	return region
+}
+
+func isStreamReturnType(out0 reflect.Type) bool {
+	return strings.Contains(out0.PkgPath(), "pkg/util/stream") || strings.HasPrefix(out0.Name(), "Stream[")
+}
+
+func isFieldCacheEligible(ft reflect.Type, fm *repo.FieldCacheMetadata) bool {
+	if fm.Mode == repo.FieldCacheSkip {
+		return false
+	}
+	if isEvictMode(fm.Mode) {
+		return true
+	}
+	out0 := ft.Out(0)
+	return out0 != gormDBType && !isStreamReturnType(out0)
+}
+
+func collectRepoCacheRegions(meta *repo.RepoMetadata, cachedFields []string) []string {
+	seen := make(map[string]struct{}, 2+len(cachedFields))
 	var regions []string
 	add := func(name string) {
 		if name == "" {
@@ -123,19 +145,18 @@ func collectRepoCacheRegions(meta *repo.RepoMetadata) []string {
 	}
 	add(meta.Name)
 	add(meta.QueryRegion)
-	for _, fm := range meta.Fields {
-		if fm.Mode == repo.FieldCacheSkip {
+	for _, fieldName := range cachedFields {
+		fm := meta.Fields[fieldName]
+		if len(fm.Evicts) > 0 {
+			for _, ev := range fm.Evicts {
+				add(targetRegionName(ev.Name, ev.Region))
+			}
 			continue
 		}
-		if fm.Name != "" || fm.Region != "" {
-			add(fm.Name)
-			add(fm.Region)
+		if target := targetRegionName(fm.Name, fm.Region); target != "" {
+			add(target)
 		} else if fm.L1Only && !meta.L1Only {
 			add(meta.QueryRegion + ".l1")
-		}
-		for _, ev := range fm.Evicts {
-			add(ev.Name)
-			add(ev.Region)
 		}
 	}
 	return regions
