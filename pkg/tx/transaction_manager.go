@@ -1,6 +1,8 @@
 package tx
 
 import (
+	"sync/atomic"
+
 	"github.com/timandy/routine"
 	"gorm.io/gorm"
 
@@ -9,7 +11,13 @@ import (
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
 
-var activeTransactions = routine.NewThreadLocal[map[*gorm.DB]*gorm.DB]()
+type activeTxEntry struct {
+	tx        *gorm.DB
+	committed *atomic.Bool
+	hooks     map[any]struct{}
+}
+
+var activeTransactions = routine.NewThreadLocal[map[*gorm.DB]*activeTxEntry]()
 
 type GormTransactionalManager struct {
 	driver    *gorm.DB           `@:"Inject"`
@@ -23,9 +31,21 @@ func (this GormTransactionalManager) New() *GormTransactionalManager {
 	return &this
 }
 
-func (this *GormTransactionalManager) getActiveTx() *gorm.DB {
+// Driver returns the underlying [*gorm.DB] driver managed by this instance.
+func (this *GormTransactionalManager) Driver() *gorm.DB {
+	return this.driver
+}
+
+func (this *GormTransactionalManager) getActiveTxEntry() *activeTxEntry {
 	if m := activeTransactions.Get(); m != nil {
 		return m[this.driver]
+	}
+	return nil
+}
+
+func (this *GormTransactionalManager) getActiveTx() *gorm.DB {
+	if entry := this.getActiveTxEntry(); entry != nil {
+		return entry.tx
 	}
 	return nil
 }
@@ -33,10 +53,28 @@ func (this *GormTransactionalManager) getActiveTx() *gorm.DB {
 func (this *GormTransactionalManager) setActiveTx(tx *gorm.DB) {
 	m := activeTransactions.Get()
 	if m == nil {
-		m = make(map[*gorm.DB]*gorm.DB)
+		m = make(map[*gorm.DB]*activeTxEntry)
 		activeTransactions.Set(m)
 	}
-	m[this.driver] = tx
+	m[this.driver] = &activeTxEntry{
+		tx:        tx,
+		committed: &atomic.Bool{},
+		hooks:     make(map[any]struct{}),
+	}
+}
+
+// MarkPartialCommitHook records key once on the current goroutine's active transaction for this
+// driver and returns its commit-outcome flag along with whether key was newly registered.
+func (this *GormTransactionalManager) MarkPartialCommitHook(key any) (*atomic.Bool, bool) {
+	entry := this.getActiveTxEntry()
+	if entry == nil {
+		return nil, false
+	}
+	if _, exists := entry.hooks[key]; exists {
+		return entry.committed, false
+	}
+	entry.hooks[key] = struct{}{}
+	return entry.committed, true
 }
 
 func (this *GormTransactionalManager) clearActiveTx() {
@@ -60,10 +98,11 @@ func (this *GormTransactionalManager) Start() Error {
 
 func (this *GormTransactionalManager) Commit() Error {
 	this.logger.Trace("Commit Transaction", "db", this)
-	if tx := this.getActiveTx(); tx != nil {
-		if err := tx.Commit().Error; err != nil {
+	if entry := this.getActiveTxEntry(); entry != nil {
+		if err := entry.tx.Commit().Error; err != nil {
 			return NewErrorFrom(err)
 		}
+		entry.committed.Store(true)
 	}
 	return nil
 }

@@ -639,3 +639,28 @@ rays:
 For development profile examples and per-database customization, see
 [Chapter 5: Logging Integration](docs/content/docs/5-logging.md).
 
+## Repository Caching
+
+Rays ORM integrates directly with [`github.com/BeamFoundry/rays-cache`](https://github.com/BeamFoundry/rays-cache)
+(`pkg/repo`) for opt-in, transaction-aware entity and derived query caching. Blank-import
+`_ "github.com/BeamFoundry/rays-cache"` and embed `cachecore.Cacheable` in any repository struct:
+
+```go
+type UserRepository struct {
+    OrmRepository[User, uint]
+    cachecore.Cacheable `Name:"users" TTL:"5m" TxAware:"true"`
+
+    findByName   func(string) *User `@:"Cache{TTL=2m,CacheNil=true}"`
+    evictByName  func(string) Error `@:"CacheEvict{Key=findByName}"`
+    evictAll     func() Error       `@:"CacheEvict{All=true}"`
+}
+```
+
+* Entity CRUD (`FindById`, `Save`, `SaveAll`, `Delete`, `DeleteById`) and derived queries automatically coordinate with
+  Rays `TransactionManager` (read bypass during transactions, post-commit sync on `End()`, discard on rollback).
+* `Stream[T]`, `*gorm.DB` query builders, `@:"CacheSkip"`, and dynamic `...OrmQueryFunc` calls automatically bypass
+  caching.
+* Access `*repo.RepositoryCache[T, K]` via `repo.Cache()` for manual invalidation after raw `Query()` mutations.
+
+See [Chapter 10: Repository Caching](docs/content/docs/10-caching.md) for complete documentation.
+

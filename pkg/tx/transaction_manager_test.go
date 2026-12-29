@@ -15,6 +15,7 @@ import (
 
 	_ "github.com/BeamFoundry/rays-orm"
 	. "github.com/BeamFoundry/rays-orm/pkg/core"
+	. "github.com/BeamFoundry/rays-orm/pkg/tx"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -71,6 +72,14 @@ var _ = Describe("GormTransactionalManager", func() {
 
 		txMgr := GetBeamScopedInstance[TransactionManager]()
 		gormTx := GetBeamScopedInstance[GormTransactional]()
+		mgr, ok := gormTx.(*GormTransactionalManager)
+		Expect(ok).To(BeTrue())
+		Expect(mgr.Driver()).NotTo(BeNil())
+
+		// Outside active transaction MarkPartialCommitHook returns (nil, false)
+		committedOutside, markedOutside := mgr.MarkPartialCommitHook("k")
+		Expect(committedOutside).To(BeNil())
+		Expect(markedOutside).To(BeFalse())
 
 		db := gormTx.Get()
 		Expect(db.AutoMigrate(&testTxModel{})).To(Succeed())
@@ -84,12 +93,23 @@ var _ = Describe("GormTransactionalManager", func() {
 		Expect(txMgr.Start()).To(Succeed())
 		Expect(gormTx.Get().Statement.Context.Value(txCtxKey{})).To(Equal("outer"))
 
+		// First MarkPartialCommitHook registers the key; second call deduplicates it
+		committedFlag, markedFirst := mgr.MarkPartialCommitHook("repo1")
+		Expect(markedFirst).To(BeTrue())
+		Expect(committedFlag).NotTo(BeNil())
+		Expect(committedFlag.Load()).To(BeFalse())
+
+		committedFlag2, markedSecond := mgr.MarkPartialCommitHook("repo1")
+		Expect(markedSecond).To(BeFalse())
+		Expect(committedFlag2).To(Equal(committedFlag))
+
 		innerCtx := context.WithValue(outerCtx, txCtxKey{}, "inner")
 		txMgr.SetContext(innerCtx)
 		Expect(gormTx.Get().Statement.Context.Value(txCtxKey{})).To(Equal("inner"))
 
 		Expect(gormTx.Get().Create(&testTxModel{Name: "a"}).Error).To(Succeed())
 		Expect(txMgr.Commit()).To(Succeed())
+		Expect(committedFlag.Load()).To(BeTrue())
 		txMgr.End()
 
 		// Rollback path

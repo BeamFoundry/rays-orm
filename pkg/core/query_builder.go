@@ -660,17 +660,23 @@ func (this *gormQuery[T, ID]) validate() Error {
 }
 
 func (this *gormQuery[T, ID]) Query(txProvider func() GormTransactional) func(in []reflect.Value) []reflect.Value {
+	hasError := this.function.Type.NumOut() > 1 && this.function.Type.Out(1) == reflect.TypeFor[Error]()
+	return this.queryFunc(txProvider, hasError, hasError)
+}
+
+func (this *gormQuery[T, ID]) QueryReportingError(txProvider func() GormTransactional) func(in []reflect.Value) []reflect.Value {
+	hasError := this.function.Type.NumOut() > 1 && this.function.Type.Out(1) == reflect.TypeFor[Error]()
+	return this.queryFunc(txProvider, hasError, true)
+}
+
+//nolint:revive // flag-parameter: hasError controls public Error/not-found semantics while appendErr adds a synthetic Error for cache wrappers
+func (this *gormQuery[T, ID]) queryFunc(txProvider func() GormTransactional, hasError, appendErr bool) func(in []reflect.Value) []reflect.Value {
 	output := this.function.Type.Out(0)
 	one := output == reflect.TypeFor[*T]()
 	multi := output.Kind() == reflect.Slice
 	optional := output == reflect.TypeFor[Optional[*T]]()
 	stream := output == reflect.TypeFor[Stream[T]]()
 	appendPK := one || optional
-
-	var hasError bool
-	if this.function.Type.NumOut() > 1 && this.function.Type.Out(1) == reflect.TypeFor[Error]() {
-		hasError = true
-	}
 
 	return func(in []reflect.Value) []reflect.Value {
 		tx := txProvider()
@@ -777,10 +783,10 @@ func (this *gormQuery[T, ID]) Query(txProvider func() GormTransactional) func(in
 		if res.Error != nil && (hasError || !errors.Is(res.Error, gorm.ErrRecordNotFound)) {
 			err := NewWrappedError("GormError", res.Error)
 			tx.SetError(err)
-			if hasError {
+			if appendErr {
 				ret = append(ret, reflect.ValueOf(err))
 			}
-		} else if hasError {
+		} else if appendErr {
 			ret = append(ret, reflect.Zero(reflect.TypeFor[Error]()))
 		}
 		return ret
