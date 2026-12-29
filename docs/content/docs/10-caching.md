@@ -50,13 +50,16 @@ annotate derived query and eviction `func` fields with `@:"Cache{...}"`, `@:"Cac
 package repositories
 
 import (
-    "gorm.io/gorm"
-
     cachecore "github.com/BeamFoundry/rays-cache/pkg/core"
     . "github.com/BeamFoundry/rays-orm/pkg/core"
     . "github.com/BeamFoundry/rays/pkg/lang"
-    . "github.com/BeamFoundry/rays/pkg/util/stream"
 )
+
+type User struct {
+    ID    uint
+    Email string
+    Role  string
+}
 
 type UserRepository struct {
     OrmRepository[User, uint]
@@ -111,7 +114,10 @@ When `Cacheable` is enabled, `OrmRepository[T, K]` automatically coordinates cac
   `FindById` falls back to the database.
 * **`Save(object)` & `SaveAll(objects)`**: Extracts entity primary keys automatically from GORM's schema after the
   database write succeeds, updates or invalidates the entity cache according to `SaveMode`, and clears all linked query
-  caches. Entities with composite primary keys (or non-extractable IDs) safely fall back to invalidation.
+  caches. Entities whose primary key cannot be extracted (for example, composite primary keys or mismatched `ID` types)
+  fall back to invalidating the entity cache (while preserving post-commit timing inside transactions). For
+  high-concurrency non-transactional updates to the same entity, set `SaveMode:"INVALIDATE"` on `Cacheable` so
+  out-of-order writers cannot overwrite a newer cached snapshot with an older one.
 * **`Delete(object)` & `DeleteById(id)`**: Evicts the deleted entity from the entity cache and clears all linked query
   caches.
 
@@ -120,11 +126,12 @@ When `Cacheable` is enabled, `OrmRepository[T, K]` automatically coordinates cac
 ## 3. Derived Queries, Eviction Triggers & Bypass Rules
 
 * **Cached derived queries:** `find*`, `query*`, and `list*` fields returning `*T`, `[]T`, or `Optional[*T]` (with or
-  without a trailing `Error`) are automatically wrapped by `RepositoryCache.WrapQueryFunc`.
+  without a trailing `Error`) are automatically wrapped by `RepositoryCache.WrapQueryFunc`. Database failures are never
+  cached as empty or negative results even when the field omits an `Error` return value and `CacheNil=true` is enabled.
 * **Standalone `@:"CacheEvict"` triggers:** `func` fields annotated with `@:"CacheEvict{...}"` (or
   `@:"Cache{Evict=true}"` / `@:"Cache{EvictAll=true}"`) that are not derived query names (such as `evictByEmail func(string) Error`
   or `resetAll func()`) are bound as pure cache eviction triggers. Standalone eviction fields must return either nothing
-  or a single error (`Error` / `error`); otherwise `PostConstruct` fails fast.
+  or a single nilable error (`Error` / `error`); otherwise `PostConstruct` fails fast.
 * **Automatic cache bypass:**
   * `@:"CacheSkip"` (or `@:"Cache{Skip=true}"`) always executes directly against the database.
   * Lazy `Stream[T]` return types automatically bypass caching.
@@ -138,19 +145,33 @@ When `Cacheable` is enabled, `OrmRepository[T, K]` automatically coordinates cac
 
 With `TxAware:"true"` (the default) and an active Rays `TransactionManager` transaction on the current goroutine:
 
-1. **Reads bypass the cache** (`FindById` and cached derived queries hit the database directly) so transactional
-   isolation and read-your-own-writes are preserved.
+1. **Reads bypass the cache** (`FindById` and derived queries without `BypassTx` hit the database directly) so
+   transactional isolation and read-your-own-writes are preserved. A derived query field annotated with
+   `@:"Cache{BypassTx=true}"` explicitly opts out of transaction-aware reads and may serve committed cached entries
+   during an active transaction.
 2. **Writes and evictions defer to `TransactionManager.AfterCommit`**: `Save`, `SaveAll`, `Delete`, `DeleteById`, and
-   `@:"CacheEvict"` capture snapshots/IDs and execute in FIFO order during `TransactionManager.End()` strictly after
-   the database transaction commits.
-3. **Rollbacks discard queued cache operations**, leaving cached entries untouched.
+   `@:"CacheEvict"` (unless `BypassTx=true` is set on the eviction directive) capture snapshots/IDs and execute in FIFO
+   order during `TransactionManager.End()` strictly after the database transaction commits.
+3. **Rollbacks and partial multi-database commits:** On an ordinary rollback, all queued `AfterCommit` cache updates are
+   discarded and cached entries remain untouched. In a best-effort multi-database transaction, if one `GormTransactionalManager`
+   database commits and a subsequent database fails to commit, `rays` discards `AfterCommit` and runs `AfterRollback` —
+   `OrmRepository` tracks per-driver commit outcomes and automatically invalidates (`InvalidateAll`) the repository cache
+   for any database that already committed while leaving rolled-back databases untouched. Custom `GormTransactional`
+   implementations that do not track per-driver commit outcomes require application-level cache invalidation during
+   partial-commit recovery.
 
 ---
 
 ## 5. Manual Invalidation (`repo.Cache()`)
 
 Direct GORM queries executed via `repo.Query(...)` (such as bulk `.Updates(...)` or `.Delete(...)`) bypass `Save` and
-`Delete`. Use `repo.Cache()` to access the underlying `*repo.RepositoryCache[T, K]` for manual invalidation:
+`Delete`. Use `repo.Cache()` to access the underlying `*repo.RepositoryCache[T, K]` for manual invalidation.
+
+> **Important:** `InvalidateAll` and `InvalidateQueries` execute **immediately** — they do not check whether a Rays
+> transaction is active. Calling them inside an active transaction clears the cache before commit, allowing concurrent
+> readers to reload and cache the pre-commit row until TTL expires.
+
+Outside a transaction (or after `txManager.Transactional(...)` returns):
 
 ```go
 if err := userRepo.Query().Where("status = ?", "EXPIRED").Delete(&User{}).Error; err != nil {
@@ -163,6 +184,23 @@ if rc := userRepo.Cache(); rc != nil {
 }
 ```
 
+Inside an active transaction, register invalidation via `txManager.AfterCommit(...)` so it runs only after commit:
+
+```go
+return txManager.Transactional(func() Error {
+    if err := userRepo.Query().Where("status = ?", "EXPIRED").Delete(&User{}).Error; err != nil {
+        return NewErrorFrom(err)
+    }
+    if rc := userRepo.Cache(); rc != nil {
+        postCtx := context.WithoutCancel(txManager.GetContext())
+        return txManager.AfterCommit(func() Error {
+            return rc.InvalidateAll(postCtx)
+        })
+    }
+    return nil
+})
+```
+
 ---
 
 ## 6. Startup Validation & Multi-Tenancy Notes
@@ -173,7 +211,12 @@ if rc := userRepo.Cache(); rc != nil {
 * **Missing `CacheManager`:** If a repository embeds `Cacheable` without a registered `CacheManager` Beam (for example,
   in unit tests that do not import `_ "github.com/BeamFoundry/rays-cache"`), `OrmRepository` logs a warning and runs
   uncached (standalone `@:"CacheEvict"` fields still bind to safe no-ops so calls never panic).
-* **Multi-tenancy (`GormTransactionalResolver`):** Combining `Cacheable` with `GormTransactionalResolver` (context
-  splitting) is rejected at startup in `PostConstruct` because a single `RepositoryCache` keys entries by entity ID and
-  query arguments rather than runtime context values, which would otherwise risk cross-tenant cache leaks. Type
-  splitting (separate repository types per database) works normally with `Cacheable`.
+* **Multi-tenancy & multi-database routing:**
+  * **Context splitting (`GormTransactionalResolver`):** Combining `Cacheable` with `GormTransactionalResolver` is
+    rejected at startup in `PostConstruct` because a single `RepositoryCache` keys entries by entity ID and query
+    arguments rather than runtime context values, which would otherwise risk cross-tenant cache leaks.
+  * **Type splitting:** Because `rays-cache` derives default cache names from the entity type `T` (e.g. `"user"` and
+    `"user.queries"`), two `Cacheable` repositories for the **same** entity type `T` routed to **different** databases
+    must specify distinct `Cacheable` `Name:"..."` (and `QueryRegion:"..."` / field `Region` when overridden) tags.
+    `PostConstruct` validates cache region ownership per database driver at startup and fails fast on accidental
+    cross-database region collisions.

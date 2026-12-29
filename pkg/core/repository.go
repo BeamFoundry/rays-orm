@@ -88,6 +88,8 @@ type OrmRepository[T any, K comparable] struct {
 	txCache            routine.ThreadLocal[*txContextEntry]
 	cacheManagers      map[string]cachecore.CacheManager `@:"Inject"`
 	repoCache          *repo.RepositoryCache[T, K]
+	idExtractor        repo.IDExtractor[T, K]
+	txProvider         *repo.CacheTransactionProvider
 }
 
 // Cache returns the repository's [repo.RepositoryCache] when caching is enabled, or nil otherwise.
@@ -148,9 +150,9 @@ func (this *OrmRepository[T, ID]) currentContext() context.Context {
 	return context.Background()
 }
 
-func (this *OrmRepository[T, ID]) findByIdDB(ctx context.Context, tx GormTransactional, id ID) (Optional[*T], Error) {
+func (this *OrmRepository[T, ID]) findByIdDB(db *gorm.DB, tx GormTransactional, id ID) (Optional[*T], Error) {
 	var t T
-	if err := tx.Get().WithContext(ctx).First(&t, id).Error; err != nil {
+	if err := db.First(&t, id).Error; err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			e := NewErrorFrom(err)
 			tx.SetError(e)
@@ -161,8 +163,8 @@ func (this *OrmRepository[T, ID]) findByIdDB(ctx context.Context, tx GormTransac
 	return OptionalOf(&t), nil
 }
 
-func (this *OrmRepository[T, ID]) findByIdDirect(ctx context.Context, tx GormTransactional, id ID) Optional[*T] {
-	val, err := this.findByIdDB(ctx, tx, id)
+func (this *OrmRepository[T, ID]) findByIdDirect(tx GormTransactional, id ID) Optional[*T] {
+	val, err := this.findByIdDB(tx.Get(), tx, id)
 	if err != nil {
 		return OptionalEmpty[*T]()
 	}
@@ -171,12 +173,12 @@ func (this *OrmRepository[T, ID]) findByIdDirect(ctx context.Context, tx GormTra
 
 func (this *OrmRepository[T, ID]) FindById(id ID) Optional[*T] {
 	tx := this.tx()
-	ctx := this.currentContext()
-	if this.repoCache == nil || (this.repoCache.Metadata().TxAware && this.txManager != nil && this.txManager.IsActive()) {
-		return this.findByIdDirect(ctx, tx, id)
+	if this.repoCache == nil || this.txProvider.ShouldBypassRead(this.repoCache.Metadata().TxAware) {
+		return this.findByIdDirect(tx, id)
 	}
-	val, err := this.repoCache.EntityCache().GetOrLoad(ctx, id, func(loadCtx context.Context) (Optional[*T], Error) {
-		res, dbErr := this.findByIdDB(loadCtx, tx, id)
+	val, err := this.repoCache.EntityCache().GetOrLoad(this.currentContext(), id, func(loadCtx context.Context) (Optional[*T], Error) {
+		db := withMergedLoadContext(loadCtx, tx.Get())
+		res, dbErr := this.findByIdDB(db, tx, id)
 		if dbErr != nil {
 			return OptionalEmpty[*T](), &dbLoadError{baseError: dbErr}
 		}
@@ -186,9 +188,68 @@ func (this *OrmRepository[T, ID]) FindById(id ID) Optional[*T] {
 		if _, ok := errors.AsType[*dbLoadError](err); ok {
 			return OptionalEmpty[*T]()
 		}
-		return this.findByIdDirect(ctx, tx, id)
+		return this.findByIdDirect(tx, id)
 	}
 	return val
+}
+
+func (this *OrmRepository[T, ID]) hasUnextractableID(objects ...*T) bool {
+	for _, obj := range objects {
+		if obj == nil {
+			continue
+		}
+		if this.idExtractor == nil {
+			return true
+		}
+		if _, ok := this.idExtractor(obj); !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (this *OrmRepository[T, ID]) invalidateEntityCacheIfNeeded(ctx context.Context, objects ...*T) {
+	meta := this.repoCache.Metadata()
+	if meta.SaveMode == cachecore.SaveModes.INVALIDATE ||
+		(meta.SaveMode == cachecore.SaveModes.AUTO && this.txProvider.ShouldBypassRead(meta.TxAware)) {
+		return
+	}
+	if !this.hasUnextractableID(objects...) {
+		return
+	}
+	if cacheErr := this.txProvider.DeferOrRun(ctx, meta.TxAware, func(c context.Context) Error {
+		return this.repoCache.EntityCache().Clear(c)
+	}); cacheErr != nil {
+		this.logger.WarnContext(ctx, "Fallback entity cache invalidation failed", "repo", meta.Name, "error", cacheErr.Error())
+	}
+}
+
+func (this *OrmRepository[T, ID]) registerPartialCommitInvalidation(ctx context.Context, tx GormTransactional) {
+	if !this.txProvider.ShouldBypassRead(this.repoCache.Metadata().TxAware) {
+		return
+	}
+	tracker, ok := tx.(txCommitTracker)
+	if !ok {
+		return
+	}
+	committed, newlyMarked := tracker.MarkPartialCommitHook(this)
+	if !newlyMarked {
+		return
+	}
+	detachedCtx := context.WithoutCancel(ctx)
+	if err := this.txManager.AfterRollback(func() Error {
+		if !committed.Load() {
+			return nil
+		}
+		postCtx, cancel := context.WithTimeout(detachedCtx, partialCommitInvalidationTimeout)
+		defer cancel()
+		if invErr := this.repoCache.InvalidateAll(postCtx); invErr != nil {
+			this.logger.WarnContext(postCtx, "Partial-commit cache invalidation failed", "repo", this.repoCache.Metadata().Name, "error", invErr.Error())
+		}
+		return nil
+	}); err != nil {
+		this.logger.WarnContext(ctx, "Failed to register partial-commit cache invalidation hook", "repo", this.repoCache.Metadata().Name, "error", err.Error())
+	}
 }
 
 func (this *OrmRepository[T, ID]) deleteDB(object *T) Error {
@@ -203,7 +264,11 @@ func (this *OrmRepository[T, ID]) deleteDB(object *T) Error {
 
 func (this *OrmRepository[T, ID]) Delete(object *T) Error {
 	if this.repoCache != nil {
-		return this.repoCache.Delete(object, this.deleteDB)
+		if err := this.repoCache.Delete(object, this.deleteDB); err != nil {
+			return err
+		}
+		this.registerPartialCommitInvalidation(this.currentContext(), this.tx())
+		return nil
 	}
 	return this.deleteDB(object)
 }
@@ -221,7 +286,11 @@ func (this *OrmRepository[T, ID]) deleteByIdDB(id ID) Error {
 
 func (this *OrmRepository[T, ID]) DeleteById(id ID) Error {
 	if this.repoCache != nil {
-		return this.repoCache.DeleteById(id, this.deleteByIdDB)
+		if err := this.repoCache.DeleteById(id, this.deleteByIdDB); err != nil {
+			return err
+		}
+		this.registerPartialCommitInvalidation(this.currentContext(), this.tx())
+		return nil
 	}
 	return this.deleteByIdDB(id)
 }
@@ -238,7 +307,14 @@ func (this *OrmRepository[T, ID]) saveDB(object *T) (*T, Error) {
 
 func (this *OrmRepository[T, ID]) Save(object *T) (*T, Error) {
 	if this.repoCache != nil {
-		return this.repoCache.Save(object, this.saveDB)
+		saved, err := this.repoCache.Save(object, this.saveDB)
+		if err != nil {
+			return nil, err
+		}
+		ctx := this.currentContext()
+		this.invalidateEntityCacheIfNeeded(ctx, saved)
+		this.registerPartialCommitInvalidation(ctx, this.tx())
+		return saved, nil
 	}
 	return this.saveDB(object)
 }
@@ -255,7 +331,14 @@ func (this *OrmRepository[T, ID]) saveAllDB(objects []*T) ([]*T, Error) {
 
 func (this *OrmRepository[T, ID]) SaveAll(objects []*T) ([]*T, Error) {
 	if this.repoCache != nil {
-		return this.repoCache.SaveAll(objects, this.saveAllDB)
+		saved, err := this.repoCache.SaveAll(objects, this.saveAllDB)
+		if err != nil {
+			return nil, err
+		}
+		ctx := this.currentContext()
+		this.invalidateEntityCacheIfNeeded(ctx, saved...)
+		this.registerPartialCommitInvalidation(ctx, this.tx())
+		return saved, nil
 	}
 	return this.saveAllDB(objects)
 }
@@ -268,7 +351,7 @@ func (this *OrmRepository[T, ID]) PostConstruct(parent any) Error {
 	reflectType := reflect.TypeOf(parent)
 	queryBuilder := gormQueryBuilder[T, ID]{}.New(this.logger)
 
-	cacheMeta, cacheErr := repo.ParseRepoMetadata(reflectType, "")
+	cacheMeta, cacheErr := repo.ParseRepoMetadata(reflectType, defaultEntityCacheName[T]())
 	if cacheErr != nil {
 		return cacheErr
 	}
@@ -281,11 +364,16 @@ func (this *OrmRepository[T, ID]) PostConstruct(parent any) Error {
 			)
 		}
 		if cm := this.resolveCacheManager(); cm != nil {
-			rc, err := repo.NewRepositoryCache[T, ID](reflectType, cm, this.txManager, buildIDExtractor[T, ID](queryBuilder.schema))
+			if regErr := registerCacheRegions(cm, resolveDriverIdentity(this.transactionManager), &cacheMeta, reflectType.String()); regErr != nil {
+				return regErr
+			}
+			this.idExtractor = buildIDExtractor[T, ID](queryBuilder.schema)
+			rc, err := repo.NewRepositoryCache[T, ID](reflectType, cm, this.txManager, this.idExtractor)
 			if err != nil {
 				return err
 			}
 			this.repoCache = rc
+			this.txProvider = repo.NewCacheTransactionProvider(this.txManager)
 		} else {
 			this.logger.Warn("Repository embeds Cacheable but no CacheManager beam is registered; running uncached", "repository", reflectType.String())
 		}
@@ -317,11 +405,24 @@ func (this *OrmRepository[T, ID]) PostConstruct(parent any) Error {
 		}
 
 		if this.repoCache != nil && (isEvict || function.Type.Out(0) != gormDBType) {
-			wrapped, wrapErr := this.repoCache.WrapQueryFunc(function, queryFn)
-			if wrapErr != nil {
-				return wrapErr
+			hasTrailingErr := function.Type.NumOut() > 1 && function.Type.Out(1) == langErrorType
+			if gormQuery != nil && !hasTrailingErr {
+				syntheticField := *function
+				syntheticField.Type = withTrailingErrorType(function.Type)
+				wrapped, wrapErr := this.repoCache.WrapQueryFunc(&syntheticField, gormQuery.QueryReportingError(this.tx))
+				if wrapErr != nil {
+					return wrapErr
+				}
+				queryFn = func(in []reflect.Value) []reflect.Value {
+					return wrapped(in)[:1]
+				}
+			} else {
+				wrapped, wrapErr := this.repoCache.WrapQueryFunc(function, queryFn)
+				if wrapErr != nil {
+					return wrapErr
+				}
+				queryFn = wrapped
 			}
-			queryFn = wrapped
 		}
 
 		f := reflect.ValueOf(parent).Elem().FieldByName(function.Name)

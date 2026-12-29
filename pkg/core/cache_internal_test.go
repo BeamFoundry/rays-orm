@@ -1,11 +1,83 @@
 package core
 
 import (
+	"context"
 	"reflect"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/BeamFoundry/rays"
+	"github.com/BeamFoundry/rays-cache/pkg/cache"
+	cachecore "github.com/BeamFoundry/rays-cache/pkg/core"
+	"github.com/BeamFoundry/rays-cache/pkg/repo"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
+
+	. "github.com/BeamFoundry/rays/pkg/core"
+	. "github.com/BeamFoundry/rays/pkg/lang"
 )
+
+type structValueError struct{}
+
+func (structValueError) Error() string { return "struct error" }
+
+type stubNonTrackerTx struct{}
+
+type failingAfterRollbackTxMgr struct {
+	TransactionManager
+}
+
+func (*failingAfterRollbackTxMgr) IsActive() bool              { return true }
+func (*failingAfterRollbackTxMgr) GetContext() context.Context { return context.Background() }
+func (*failingAfterRollbackTxMgr) AfterRollback(func() Error) Error {
+	return NewError("HookError", "after rollback failed")
+}
+
+type stubTrackerTx struct {
+	stubNonTrackerTx
+	flag atomic.Bool
+}
+
+func (s *stubTrackerTx) MarkPartialCommitHook(_ any) (*atomic.Bool, bool) {
+	return &s.flag, true
+}
+
+func TestRegisterPartialCommitHookErrorLog(t *testing.T) {
+	type item struct{ ID uint }
+	type cachedItemRepo struct {
+		OrmRepository[item, uint]
+		cachecore.Cacheable `Name:"internal_hook_err"`
+	}
+	cm := cache.NewCacheManager(nil, nil, nil, OptionalEmpty[cachecore.InvalidationBus](), nil, nil)
+	defer func() {
+		if closeErr := cm.Close(); closeErr != nil {
+			t.Errorf("failed to close cache manager: %v", closeErr)
+		}
+	}()
+
+	txMgr := &failingAfterRollbackTxMgr{}
+	rc, err := repo.NewRepositoryCache[item, uint](reflect.TypeFor[*cachedItemRepo](), cm, txMgr, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	r := &OrmRepository[item, uint]{
+		txManager:  txMgr,
+		logger:     rays.ApplicationContext().LoggerForPackage("github.com/BeamFoundry/rays-orm/pkg/core"),
+		repoCache:  rc,
+		txProvider: repo.NewCacheTransactionProvider(txMgr),
+	}
+	r.registerPartialCommitInvalidation(context.Background(), &stubTrackerTx{})
+}
+
+func (*stubNonTrackerTx) Start() Error     { return nil }
+func (*stubNonTrackerTx) Commit() Error    { return nil }
+func (*stubNonTrackerTx) Rollback() Error  { return nil }
+func (*stubNonTrackerTx) End()             {}
+func (*stubNonTrackerTx) SetError(_ Error) {}
+func (*stubNonTrackerTx) Error() Error     { return nil }
+func (*stubNonTrackerTx) Get() *gorm.DB    { return &gorm.DB{} }
 
 func TestBuildIDExtractor(t *testing.T) {
 	t.Run("nil schema returns nil", func(t *testing.T) {
@@ -93,17 +165,100 @@ func TestBuildStandaloneEvictFn(t *testing.T) {
 	if _, err := buildStandaloneEvictFn(reflect.TypeFor[func() (int, error)]()); err == nil {
 		t.Fatal("expected error for multi-return signature")
 	}
+	if _, err := buildStandaloneEvictFn(reflect.TypeFor[func() structValueError]()); err == nil {
+		t.Fatal("expected error for non-nilable struct error return type")
+	}
 }
 
-func TestOrmRepositoryCurrentContextFallback(t *testing.T) {
-	var r OrmRepository[struct{ ID uint }, uint]
+func TestCacheHelpers(t *testing.T) {
+	type namedEntity struct{ ID uint }
+
+	var r OrmRepository[namedEntity, uint]
 	if ctx := r.currentContext(); ctx == nil {
 		t.Fatal("expected non-nil background context when txManager is nil")
+	}
+	if r.hasUnextractableID(nil) {
+		t.Fatal("expected false for nil entity slice element")
+	}
+	if !r.hasUnextractableID(&namedEntity{ID: 1}) {
+		t.Fatal("expected true when idExtractor is nil")
+	}
+
+	if got := defaultEntityCacheName[namedEntity](); got != "namedentity" {
+		t.Fatalf("expected namedentity, got %q", got)
+	}
+	if got := defaultEntityCacheName[*namedEntity](); got != "namedentity" {
+		t.Fatalf("expected namedentity for pointer type, got %q", got)
+	}
+	if got := defaultEntityCacheName[struct{ ID uint }](); got != "entity" {
+		t.Fatalf("expected entity for anonymous struct, got %q", got)
 	}
 
 	// Ensure no-PK schema returns nil extractor too.
 	noPK := &schema.Schema{}
 	if ext := buildIDExtractor[struct{ Name string }, uint](noPK); ext != nil {
 		t.Fatal("expected nil extractor for schema without primary keys")
+	}
+
+	// Non-gormDriverProvider falls back to tx identity.
+	stub := &stubNonTrackerTx{}
+	if resolveDriverIdentity(stub) != stub {
+		t.Fatal("expected custom GormTransactional to serve as its own driver identity")
+	}
+
+	// collectRepoCacheRegions skips empty, duplicates, and skipped fields while collecting evicts.
+	meta := &repo.RepoMetadata{
+		Name:        "users",
+		QueryRegion: "users.queries",
+		Fields: map[string]repo.FieldCacheMetadata{
+			"skip":  {Mode: repo.FieldCacheSkip, Region: "ignored"},
+			"q":     {Mode: repo.FieldCacheEnabled, Name: "users.custom", Region: "users.queries"},
+			"evict": {Mode: repo.FieldCacheEvict, Evicts: []repo.FieldEvictMetadata{{Name: "users.ev1", Region: "users.ev2"}}},
+		},
+	}
+	regions := collectRepoCacheRegions(meta)
+	if len(regions) != 5 {
+		t.Fatalf("expected 5 unique regions, got %v", regions)
+	}
+
+	// withMergedLoadContext preserves provider values/deadlines and falls back to loadCtx values/cancellation.
+	baseDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	type keyA struct{}
+	type keyB struct{}
+	loadCtx := context.WithValue(context.Background(), keyB{}, "from-load")
+
+	// Background provider context falls back directly to loadCtx.
+	mergedBG := withMergedLoadContext(loadCtx, baseDB.WithContext(context.Background()))
+	if mergedBG.Statement.Context.Value(keyB{}) != "from-load" {
+		t.Fatal("expected loadCtx value when provider context is Background")
+	}
+
+	// Provider context with values and no Done merges with cancellable loadCtx.
+	provCtx := context.WithValue(context.Background(), keyA{}, "from-provider")
+	cancelLoadCtx, cancel := context.WithTimeout(loadCtx, time.Minute)
+	defer cancel()
+	merged := withMergedLoadContext(cancelLoadCtx, baseDB.WithContext(provCtx))
+	if merged.Statement.Context.Value(keyA{}) != "from-provider" {
+		t.Fatal("expected provider context value to be preserved")
+	}
+	if merged.Statement.Context.Value(keyB{}) != "from-load" {
+		t.Fatal("expected loadCtx fallback value to be preserved")
+	}
+	if _, hasDeadline := merged.Statement.Context.Deadline(); !hasDeadline {
+		t.Fatal("expected deadline from cancellable loadCtx when provider context has no Done")
+	}
+
+	// Provider context with its own deadline retains provider deadline.
+	provDeadlineCtx, provCancel := context.WithTimeout(provCtx, time.Second)
+	defer provCancel()
+	mergedDeadline := withMergedLoadContext(loadCtx, baseDB.WithContext(provDeadlineCtx))
+	if mergedDeadline.Statement.Context.Value(keyA{}) != "from-provider" {
+		t.Fatal("expected provider value with deadline")
+	}
+	if _, hasDeadline := mergedDeadline.Statement.Context.Deadline(); !hasDeadline {
+		t.Fatal("expected provider deadline to be preserved")
 	}
 }
