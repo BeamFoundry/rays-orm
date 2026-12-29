@@ -3,7 +3,7 @@ module github.com/BeamFoundry/rays-orm/pkg/contrib/otel
 go 1.27
 
 require (
-	github.com/BeamFoundry/rays v0.6.0-rc.2
+	github.com/BeamFoundry/rays v0.6.0-rc.5
 	github.com/onsi/ginkgo/v2 v2.39.1
 	github.com/onsi/gomega v1.47.1
 	go.opentelemetry.io/otel v1.47.0

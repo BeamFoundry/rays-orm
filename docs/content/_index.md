@@ -21,3 +21,5 @@ generation, and context-passing for transactions.
 6. [Testing & Environments](/rays-orm/docs/6-testing-environments/)
 7. [Advanced Querying](/rays-orm/docs/7-advanced-querying/)
 8. [Hooks & Soft Deletes](/rays-orm/docs/8-hooks-and-soft-deletes/)
+9. [OpenTelemetry Integration](/rays-orm/docs/9-opentelemetry/)
+10. [Repository Caching](/rays-orm/docs/10-caching/)
