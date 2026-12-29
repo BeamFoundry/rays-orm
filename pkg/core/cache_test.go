@@ -156,8 +156,9 @@ type uncachedBuilderL1RepoA struct {
 	OrmRepository[User, uint]
 	cachecore.Cacheable `Name:"l1_builder_a" QueryRegion:"l1_builder_shared"`
 
-	queryAllByAgeBetween func(uint, uint) *gorm.DB `@:"Cache{L1Only=true}"`
-	streamAllByName      func(string) Stream[User] `@:"Cache{L1Only=true}"`
+	queryAllByAgeBetween func(uint, uint) *gorm.DB   `@:"Cache{L1Only=true}"`
+	streamAllByName      func(string) Stream[User]   `@:"Cache{L1Only=true}"`
+	findByName           func(string) (*User, error) `@:"Cache{L1Only=true}"`
 }
 
 type uncachedBuilderL1RepoB struct {

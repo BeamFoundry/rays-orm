@@ -239,6 +239,24 @@ func TestCacheHelpers(t *testing.T) {
 		t.Fatalf("expected regions %v, got %v", expected, regions)
 	}
 
+	// isFieldCacheEligible rejects non-cacheable signatures (0 outs, >2 outs, non-lang.Error 2nd out, error-implementing out0).
+	defaultMeta := &repo.FieldCacheMetadata{Mode: repo.FieldCacheDefault}
+	if isFieldCacheEligible(reflect.TypeFor[func()](), defaultMeta) {
+		t.Fatal("expected 0-return func to be ineligible")
+	}
+	if isFieldCacheEligible(reflect.TypeFor[func() (int, Error, int)](), defaultMeta) {
+		t.Fatal("expected 3-return func to be ineligible")
+	}
+	if isFieldCacheEligible(reflect.TypeFor[func() (*namedEntity, error)](), defaultMeta) {
+		t.Fatal("expected (*T, error) func with non-lang.Error to be ineligible")
+	}
+	if isFieldCacheEligible(reflect.TypeFor[func() structValueError](), defaultMeta) {
+		t.Fatal("expected error-implementing first return to be ineligible")
+	}
+	if !isFieldCacheEligible(reflect.TypeFor[func() (*namedEntity, Error)](), defaultMeta) {
+		t.Fatal("expected (*T, lang.Error) func to be eligible")
+	}
+
 	// withMergedLoadContext preserves provider values/deadlines and falls back to loadCtx values/cancellation.
 	baseDB, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
 	if err != nil {

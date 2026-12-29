@@ -431,8 +431,7 @@ func (this *OrmRepository[T, ID]) PostConstruct(parent any) Error {
 	for _, pf := range pending {
 		queryFn := pf.queryFn
 		if this.repoCache != nil && pf.eligible {
-			hasTrailingErr := pf.function.Type.NumOut() > 1 && pf.function.Type.Out(1) == langErrorType
-			if pf.gormQuery != nil && !hasTrailingErr {
+			if pf.gormQuery != nil && pf.function.Type.NumOut() == 1 {
 				syntheticField := *pf.function
 				syntheticField.Type = withTrailingErrorType(pf.function.Type)
 				wrapped, wrapErr := this.repoCache.WrapQueryFunc(&syntheticField, pf.gormQuery.QueryReportingError(this.tx))

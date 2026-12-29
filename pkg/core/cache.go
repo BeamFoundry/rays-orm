@@ -127,8 +127,12 @@ func isFieldCacheEligible(ft reflect.Type, fm *repo.FieldCacheMetadata) bool {
 	if isEvictMode(fm.Mode) {
 		return true
 	}
+	numOut := ft.NumOut()
+	if numOut == 0 || numOut > 2 || (numOut == 2 && ft.Out(1) != langErrorType) {
+		return false
+	}
 	out0 := ft.Out(0)
-	return out0 != gormDBType && !isStreamReturnType(out0)
+	return out0 != gormDBType && !out0.Implements(errorInterfaceType) && !isStreamReturnType(out0)
 }
 
 func collectRepoCacheRegions(meta *repo.RepoMetadata, cachedFields []string) []string {
