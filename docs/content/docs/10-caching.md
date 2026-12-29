@@ -155,10 +155,11 @@ With `TxAware:"true"` (the default) and an active Rays `TransactionManager` tran
 3. **Rollbacks and partial multi-database commits:** On an ordinary rollback, all queued `AfterCommit` cache updates are
    discarded and cached entries remain untouched. In a best-effort multi-database transaction, if one `GormTransactionalManager`
    database commits and a subsequent database fails to commit, `rays` discards `AfterCommit` and runs `AfterRollback` —
-   `OrmRepository` tracks per-driver commit outcomes and automatically invalidates (`InvalidateAll`) the repository cache
-   for any database that already committed while leaving rolled-back databases untouched. Custom `GormTransactional`
-   implementations that do not track per-driver commit outcomes require application-level cache invalidation during
-   partial-commit recovery.
+   for base repository write methods (`Save`, `SaveAll`, `Delete`, `DeleteById`), `OrmRepository` tracks per-driver
+   commit outcomes and automatically invalidates (`InvalidateAll`) the repository cache for any database that already
+   committed while leaving rolled-back databases untouched. Raw `repo.Query(...)` writes and custom `GormTransactional`
+   implementations that do not track per-driver commit outcomes are not automatically tracked and require
+   application-level cache invalidation during partial-commit recovery.
 
 ---
 
@@ -184,7 +185,9 @@ if rc := userRepo.Cache(); rc != nil {
 }
 ```
 
-Inside an active transaction, register invalidation via `txManager.AfterCommit(...)` so it runs only after commit:
+Inside an active transaction, register invalidation via `txManager.AfterCommit(...)` — and in multi-database
+transactions, also via `txManager.AfterRollback(...)` so a partial commit still invalidates the cache (on an ordinary
+rollback the extra invalidation simply triggers a reload on the next read):
 
 ```go
 return txManager.Transactional(func() Error {
@@ -193,9 +196,13 @@ return txManager.Transactional(func() Error {
     }
     if rc := userRepo.Cache(); rc != nil {
         postCtx := context.WithoutCancel(txManager.GetContext())
-        return txManager.AfterCommit(func() Error {
+        invalidate := func() Error {
             return rc.InvalidateAll(postCtx)
-        })
+        }
+        if err := txManager.AfterCommit(invalidate); err != nil {
+            return err
+        }
+        return txManager.AfterRollback(invalidate)
     }
     return nil
 })

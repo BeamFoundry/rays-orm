@@ -127,8 +127,12 @@ func collectRepoCacheRegions(meta *repo.RepoMetadata) []string {
 		if fm.Mode == repo.FieldCacheSkip {
 			continue
 		}
-		add(fm.Name)
-		add(fm.Region)
+		if fm.Name != "" || fm.Region != "" {
+			add(fm.Name)
+			add(fm.Region)
+		} else if fm.L1Only && !meta.L1Only {
+			add(meta.QueryRegion + ".l1")
+		}
 		for _, ev := range fm.Evicts {
 			add(ev.Name)
 			add(ev.Region)

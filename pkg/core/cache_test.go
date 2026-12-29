@@ -138,6 +138,19 @@ type isolatedSplitUserRepoB struct {
 	cachecore.Cacheable `Name:"isolated_users_b" TTL:"5m"`
 }
 
+//nolint:unused // Inspected via reflection in PostConstruct
+type collidingImplicitL1RepoA struct {
+	OrmRepository[User, uint]
+	cachecore.Cacheable `Name:"l1_imp_a" QueryRegion:"l1_imp_shared"`
+
+	findByName func(string) *User `@:"Cache{L1Only=true}"`
+}
+
+type collidingImplicitL1RepoB struct {
+	OrmRepository[User, uint]
+	cachecore.Cacheable `Name:"l1_imp_b" QueryRegion:"l1_imp_shared.l1"`
+}
+
 type splitCachedDBConfig struct {
 	Configuration
 	dbA *gorm.DB
@@ -154,7 +167,9 @@ func (this *splitCachedDBConfig) DB(ctx context.Context) *gorm.DB {
 		Expect(this.dbB.AutoMigrate(&User{})).NotTo(HaveOccurred())
 	}
 	repoType := OrmRepositoryTypeFromContext(ctx)
-	if repoType == reflect.TypeFor[*collidingSplitUserRepoB]() || repoType == reflect.TypeFor[*isolatedSplitUserRepoB]() {
+	if repoType == reflect.TypeFor[*collidingSplitUserRepoB]() ||
+		repoType == reflect.TypeFor[*isolatedSplitUserRepoB]() ||
+		repoType == reflect.TypeFor[*collidingImplicitL1RepoB]() {
 		return this.dbB
 	}
 	return this.dbA
@@ -525,6 +540,17 @@ var _ = Describe("Repository Caching (rays-cache/pkg/repo)", func() {
 		collisionErr := GetContainer().Initialize()
 		Expect(collisionErr).To(HaveOccurred())
 		Expect(collisionErr.Name()).To(Equal("IllegalStateError"))
+
+		// 1b. Cross-database collision on implicit .l1 query region also fails fast
+		GetContainer().Reset()
+		AddBeamFor(&splitCachedDBConfig{})
+		AddBeamFor(newTestCacheManager(nil, nil))
+		AddBeamFor(&collidingImplicitL1RepoA{})
+		AddBeamFor(&collidingImplicitL1RepoB{})
+		GetContainer().EnableScanning()
+		l1CollisionErr := GetContainer().Initialize()
+		Expect(l1CollisionErr).To(HaveOccurred())
+		Expect(l1CollisionErr.Name()).To(Equal("IllegalStateError"))
 
 		// 2. Distinct Cacheable Name tags isolate split-DB caches and handle partial multi-DB commit
 		GetContainer().Reset()

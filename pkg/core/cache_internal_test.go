@@ -206,19 +206,20 @@ func TestCacheHelpers(t *testing.T) {
 		t.Fatal("expected custom GormTransactional to serve as its own driver identity")
 	}
 
-	// collectRepoCacheRegions skips empty, duplicates, and skipped fields while collecting evicts.
+	// collectRepoCacheRegions skips empty, duplicates, and skipped fields while collecting evicts and implicit .l1 regions.
 	meta := &repo.RepoMetadata{
 		Name:        "users",
 		QueryRegion: "users.queries",
 		Fields: map[string]repo.FieldCacheMetadata{
-			"skip":  {Mode: repo.FieldCacheSkip, Region: "ignored"},
-			"q":     {Mode: repo.FieldCacheEnabled, Name: "users.custom", Region: "users.queries"},
-			"evict": {Mode: repo.FieldCacheEvict, Evicts: []repo.FieldEvictMetadata{{Name: "users.ev1", Region: "users.ev2"}}},
+			"skip":   {Mode: repo.FieldCacheSkip, Region: "ignored"},
+			"q":      {Mode: repo.FieldCacheEnabled, Name: "users.custom", Region: "users.queries"},
+			"l1Only": {Mode: repo.FieldCacheEnabled, L1Only: true},
+			"evict":  {Mode: repo.FieldCacheEvict, Evicts: []repo.FieldEvictMetadata{{Name: "users.ev1", Region: "users.ev2"}}},
 		},
 	}
 	regions := collectRepoCacheRegions(meta)
-	if len(regions) != 5 {
-		t.Fatalf("expected 5 unique regions, got %v", regions)
+	if len(regions) != 6 {
+		t.Fatalf("expected 6 unique regions (including implicit .l1), got %v", regions)
 	}
 
 	// withMergedLoadContext preserves provider values/deadlines and falls back to loadCtx values/cancellation.
